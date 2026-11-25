@@ -108,6 +108,7 @@ from .survey import (
     bump_prs,
     bust_progress_cache,
     cascade,
+    unknown_area_prs,
     fix_disposition,
     owns_author,
     owns_pr,
@@ -639,6 +640,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     claim_collision = False
     from .state_repair import retry_key
 
+    unknown_area = unknown_area_prs(sv)
     for stage, c in cascade(sv, [stage for stage in round_stages(opts) if want(opts.only, stage)]):
         if not opts.dry_run and c.pr and w.counters.read(retry_key(c.pr, c.head)) > time.time():
             w.selection_changed = True
@@ -664,6 +666,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             p = next((p for p in sv.open_prs if p.number == c.pr), None)
             areas = [label[8:] for label in p.labels if label.startswith("roadmap/")] if p else []
             log(f"Global PR work: trying {stage} #{c.pr} ({', '.join(areas) or 'shared maintenance'})")
+        if c.pr in unknown_area:
+            log(f"roadmap {sv.roadmap_only}: no in-area PR work left; trying {stage} #{c.pr} (unknown area)")
         collisions_before = getattr(getattr(w, "claims", None), "collisions", 0)
         rc = dispatch(stage, w, sv, c, opts)
         claim_collision |= getattr(getattr(w, "claims", None), "collisions", 0) > collisions_before

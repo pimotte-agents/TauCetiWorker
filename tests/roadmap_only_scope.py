@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""A pinned --roadmap-only area selects only PRs known to belong to it: unknown areas are excluded."""
+"""A pinned --roadmap-only area is strictly prioritized: unknown-area PRs are kept, but come last."""
 
-import importlib
 import sys
 from pathlib import Path
 
@@ -10,6 +9,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tauceti_tools import survey_facts as shared
 
 from tauceti_worker import survey_facts
+from tauceti_worker.survey import AUTO_STAGES, Candidate, PRInfo, Survey, cascade, unknown_area_prs
+
+
+def pr(number, labels=(), head_ref="feature", targets=(), bump=False):
+    return PRInfo(
+        number=number,
+        head_oid="b" * 40,
+        head_ref=("bump-mathlib/" + "c" * 40) if bump else head_ref,
+        head_owner="TauCetiProject",
+        head_repo="TauCeti",
+        is_draft=False,
+        mergeable="MERGEABLE",
+        author="tauceti-review-bot[bot]" if bump else "someone",
+        build_success=True,
+        build_failed=False,
+        author_is_bot=bump,
+        labels=list(labels),
+        target_focuses=tuple(targets),
+    )
 
 
 def main():
@@ -21,44 +39,42 @@ def main():
         print(f"[{'OK ' if ok else 'XX '}] {message}: {actual!r} (want {expected!r})")
         fails += not ok
 
-    in_scope = survey_facts.in_scope
-    check(
-        "roadmap/Unknown is excluded from a pinned area", in_scope(["roadmap/Unknown"], (), "roadmap/x", "PDE"), False
-    )
-    check(
-        "an unlabeled roadmap/ branch without a target is excluded from a pinned area",
-        in_scope([], (), "roadmap/work", "PDE"),
-        False,
-    )
-    check("the pinned area itself is selected", in_scope(["roadmap/PDE"], (), "roadmap/x", "PDE"), True)
-    check(
-        "a known area label outranks roadmap/Unknown",
-        in_scope(["roadmap/PDE", "roadmap/Unknown"], (), "roadmap/x", "PDE"),
-        True,
-    )
-    check("a target marker places an unlabeled roadmap/ branch", in_scope([], ("PDE",), "roadmap/work", "PDE"), True)
-    check("another area stays excluded", in_scope(["roadmap/Topology"], (), "roadmap/x", "PDE"), False)
-    check("non-roadmap maintenance PRs stay in the shared pool", in_scope([], (), "feature", "PDE"), True)
-    check("roadmap/none stays in the shared pool", in_scope(["roadmap/none"], (), "feature", "PDE"), True)
-    for scope in ("", "any", "auto"):
-        check(f"unpinned scope {scope!r} keeps roadmap/Unknown", in_scope(["roadmap/Unknown"], (), "", scope), True)
-    check(
-        "skip does not admit unknown areas under a pinned area",
-        in_scope(["roadmap/Unknown"], (), "", "PDE", ["Topology"]),
-        False,
-    )
-    check("the shared reduction is unchanged", shared.in_scope(["roadmap/Unknown"], (), "", "PDE"), True)
+    # Scope: the worker uses the shared reduction, which keeps unknown areas in every scope.
+    check("worker scope is the shared reduction", survey_facts.in_scope is shared.in_scope, True)
+    check("roadmap/Unknown stays in a pinned scope", survey_facts.in_scope(["roadmap/Unknown"], (), "", "PDE"), True)
+    check("another area stays excluded", survey_facts.in_scope(["roadmap/Topology"], (), "", "PDE"), False)
 
-    # Every worker selection path must use the strict variant, not the shared reduction.
-    survey = importlib.import_module("tauceti_worker.survey")
-    check("survey selection uses the strict scope", survey.in_scope is in_scope, True)
-    source = Path(importlib.import_module("tauceti_worker.source_survey").__file__).read_text()
+    def survey(scope):
+        sv = Survey(worker_id="test", roadmap_only=scope)
+        sv.open_prs = [
+            pr(1, ["roadmap/Unknown"], "roadmap/x"),
+            pr(2, ["roadmap/PDE"], "roadmap/y"),
+            pr(3),  # non-roadmap maintenance
+            pr(4, (), "roadmap/work"),  # unlabeled roadmap branch, no target marker
+            pr(5, (), "roadmap/work", targets=("PDE",)),  # placed by its target marker
+            pr(6, ["roadmap/PDE", "roadmap/Unknown"], "roadmap/z"),  # known label outranks Unknown
+            pr(9, bump=True),
+        ]
+        sv.rebaseable.actionable += [Candidate(1, "b" * 40, "conflicting"), Candidate(3, "b" * 40, "conflicting")]
+        sv.needs_fix.actionable += [Candidate(4, "b" * 40, "blocking"), Candidate(9, "b" * 40, "blocking")]
+        sv.reviewable.actionable += [Candidate(n, "b" * 40, "ready") for n in (2, 5, 6)]
+        return sv
+
+    pinned = survey("PDE")
+    check("unknown-area PRs under a pinned area", unknown_area_prs(pinned), {1, 4})
     check(
-        "source survey imports the strict scope",
-        source.count("from .survey_facts import in_scope") >= 2
-        and "tauceti_tools.survey_facts import in_scope" not in source,
-        True,
+        "pinned cascade: bumps, then in-area and maintenance in stage order, then unknown areas",
+        [(stage, c.pr) for stage, c in cascade(pinned, AUTO_STAGES)],
+        [("fix", 9), ("rebase", 3), ("review", 2), ("review", 5), ("review", 6), ("rebase", 1), ("fix", 4)],
     )
+    for scope in ("", "any", "auto"):
+        sv = survey(scope)
+        check(f"unpinned scope {scope!r} ranks nothing as unknown", unknown_area_prs(sv), set())
+        check(
+            f"unpinned scope {scope!r} keeps plain stage order",
+            [(stage, c.pr) for stage, c in cascade(sv, AUTO_STAGES)],
+            [("fix", 9), ("rebase", 1), ("rebase", 3), ("fix", 4), ("review", 2), ("review", 5), ("review", 6)],
+        )
 
     print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} assertion failure(s)")
     return 1 if fails else 0

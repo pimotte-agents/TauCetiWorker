@@ -1383,17 +1383,37 @@ def bump_prs(sv: Survey) -> set[int]:
     return {p.number for p in sv.open_prs if p.automatic_bump}
 
 
+def unknown_area_prs(sv: Survey) -> set[int]:
+    """Open PRs whose roadmap area is unknown, when this survey is pinned to one concrete area.
+
+    Unknown means `roadmap/Unknown` with no known area label, or an unlabeled `roadmap/` branch
+    with no target marker. The shared scope keeps them in every area so the labeler cannot strand
+    them; a pinned worker still tends them, but only after all of its own area's work. Unpinned
+    scopes have nothing to rank them below, so the set is empty there.
+    """
+    if getattr(sv, "roadmap_only", "") in ("", "any", "auto"):
+        return set()
+    return {
+        p.number
+        for p in getattr(sv, "open_prs", ())
+        if roadmap_focuses(p.labels, p.target_focuses, p.head_ref) is None
+    }
+
+
 def cascade(sv: Survey, stages) -> list[tuple[str, Candidate]]:
     """Actionable (stage, candidate) pairs in the order a round offers them.
 
     Every stage's work on an automatic Mathlib bump comes first, in stage order: its conflicts,
     red build, review findings and pending reviews. Main moves faster than an ordinary queue
     position allows a bump round to start, so a bump that waits behind unrelated work goes stale
-    again before it can be admitted. Everything else follows in the usual stage order.
+    again before it can be admitted. Everything else follows in the usual stage order, except that
+    a worker pinned to one roadmap area strictly prefers that area: PRs whose area is unknown come
+    last, after every stage's in-area and maintenance work (but still before new authoring).
     """
     bumps = bump_prs(sv)
+    unknown = unknown_area_prs(sv) - bumps
     pairs = [(stage, c) for stage in stages for c in sv.kind(stage).actionable]
-    return [pair for pair in pairs if pair[1].pr in bumps] + [pair for pair in pairs if pair[1].pr not in bumps]
+    return sorted(pairs, key=lambda pair: 0 if pair[1].pr in bumps else 2 if pair[1].pr in unknown else 1)
 
 
 def _next_auto_stage(sv: Survey) -> str | None:
