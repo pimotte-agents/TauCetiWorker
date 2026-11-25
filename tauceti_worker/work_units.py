@@ -10,28 +10,37 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from pathlib import Path
 
+from tauceti_tools.forge import ForgeError
+
+from . import peer_claims
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
+    BuildCacheWait,
     _claude_review_model,
     _codex_review_model_override,
     _kiro_review_model,
+    claude_review_file_flags,
     fetch_git_source,
     fetch_ref,
     fill_prompt,
     host_agent_argv,
     local_verification,
+    note_codex_round_rejection,
     prepare_checkout,
     quality_scope,
     resolve_authoring_profile,
     resolve_codex_model_access,
     review_in_bubble,
+    review_roadmap,
     run_agent_host,
     run_in_bubble,
     run_to_logfile,
@@ -46,6 +55,7 @@ from .config import (
     Die,
     GitHubUnavailable,
     NoProgress,
+    ReviewSourceUnavailable,
     SharedStateUnavailable,
     environment,
     extra_roadmap_prompt,
@@ -56,6 +66,7 @@ from .config import (
     roadmap_areas,
     roadmap_only,
     roadmap_skip,
+    roadmap_targets,
     warn_red,
 )
 from .constants import (
@@ -66,7 +77,9 @@ from .constants import (
     EX_CLAIM_COLLISION,
     EX_NOPROGRESS,
     MAX_FIX_ATTEMPTS,
+    MAX_FIX_ROUNDS_WITHOUT_APPROVAL,
     MAX_INFRA_REFUNDS,
+    MAX_REVIEW_ERRORS,
     OPENROUTER_MODELS,
     PR_TASKS,
     PROGRESS_ATTEMPT_GAP,
@@ -80,10 +93,12 @@ from .constants import (
     REVIEW_HEAD_CHANGED_EXIT,
     REVIEW_PREPARATION_WAIT_EXIT,
     REVIEW_PROVIDER_DOWN_EXIT,
+    REVIEW_PUBLICATION_SUPERSEDED_EXIT,
     ROADMAP,
     SANDBOX_DEFAULT,
     TAUCETI,
 )
+from .excerpt import ends
 from .github import GitHub, GitHubError, can_push, claims_repo, ensure_fork, gh_run, me, review_publisher
 from .github_state import enabled as github_state_enabled
 from .intentions import avoid_list
@@ -105,6 +120,7 @@ from .survey import (
     Counters,
     PRInfo,
     Survey,
+    age_spread,
     bump_prs,
     bust_progress_cache,
     cascade,
@@ -114,9 +130,27 @@ from .survey import (
     owns_pr,
     prioritize_review_candidates,
     progress_argv,
+    review_cap_close_key,
+    review_error_key,
     spread_candidates,
     survey,
 )
+from .targets import (
+    GitHubMarkerReads,
+    TargetItem,
+    Targets,
+    candidates,
+    github_history_enabled,
+    inventory_keys,
+    landed_pr,
+    live_targets,
+    load_targets,
+    open_pr,
+    overlay_live,
+    render_assignment,
+    target_markers,
+)
+from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope
 from .worker_sources import pull_url as source_pull_url
 from .worker_sources import repository_url as source_repository_url
 
@@ -153,6 +187,113 @@ def _branch_claimed_elsewhere(w, pr: int) -> bool:
     if getattr(getattr(w, "gh", None), "worker_capable", False) is True:
         return False
     return _claim_held_elsewhere(w, f"branch/{pr}", claims_repo())
+
+
+def _apply_build_affinity(w, sv, opts) -> None:
+    """Offer PRs this worker built first and defer peers' briefly (build_affinity.py).
+
+    Operator-named PRs, bumps and bubble rounds (whose builds use a container's store) never wait,
+    and a host whose authoring is paused does not leave workers idle for it.
+    """
+    from . import build_affinity
+
+    if opts.dry_run or getattr(opts, "prs", None) or not w.cfg.wid:
+        return
+    scope, bumps, now = _claim_scope(w), bump_prs(sv), time.time()
+    # A prepared survey is offered again for later tiers; keep what an earlier pass deferred so a
+    # candidate whose grace has since expired comes back.
+    held = sv.__dict__.setdefault("_build_affinity_deferred", {})
+    for stage in build_affinity.STAGES:
+        if stage not in round_stages(opts) or not want(opts.only, stage) or _bubble(stage, opts):
+            continue
+        kind = sv.kind(stage)
+        candidates = kind.actionable + [c for c in held.get(stage, []) if c not in kind.actionable]
+        try:
+            ordered, deferred = build_affinity.prioritize(scope, w.cfg.wid, candidates, now=now)
+        except Exception as error:  # noqa: BLE001 - a hint must never cost a round
+            log(f"  {stage}: build affinity skipped ({type(error).__name__}: {error})")
+            continue
+        ordered += [c for c in deferred if c.pr in bumps]
+        deferred = [c for c in deferred if c.pr not in bumps]
+        if sv.roadmap_backpressure and deferred:
+            ordered.extend(deferred)
+            deferred = []
+        held[stage] = deferred
+        kind.actionable = ordered
+        if deferred:
+            log(
+                f"  {stage}: deferring {len(deferred)} PR(s) to the workers that built them "
+                f"(first refusal for {build_affinity.FIX_AFFINITY_GRACE_S // 60}m)"
+            )
+
+
+def _claim_scope(w) -> str:
+    """The repository a candidate's leases belong to, qualified by forge where the source has one."""
+    gh = getattr(w, "gh", None)
+    repository = getattr(gh, "repository", None)
+    key = getattr(repository, "key", None)
+    return key if isinstance(key, str) else str(getattr(gh, "repo", ""))
+
+
+def _fix_cap_spent(w, c: Candidate) -> bool:
+    """Whether review already sent back MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads of this PR on this host."""
+    return len(peer_claims.fixed_heads(_claim_scope(w), c.pr) - {c.head}) >= MAX_FIX_ROUNDS_WITHOUT_APPROVAL
+
+
+def _fix_cap_reached(w, c: Candidate) -> bool:
+    """Count the heads of this PR that review sent back for a fix on this host, and stop at the cap.
+
+    Called once the PR's live review state confirms a fix at `c.head`. Each distinct head here is one
+    review that asked for changes after a push, so MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads mean
+    that many fix and review cycles without an approval. At the cap the fleet closes a PR it maintains
+    (_close_capped_pr) and stops offering fix rounds for anyone else's."""
+    if _fix_cap_spent(w, c):
+        return True
+    peer_claims.note_fixed_head(_claim_scope(w), c.pr, c.head)
+    return False
+
+
+def _github_clone_url(owner: str, repo: str) -> str:
+    return f"https://github.com/{owner}/{repo}.git"
+
+
+def _pull_ref_missing(result, pr: int) -> bool:
+    """`gh pr checkout` failed because GitHub has no refs/pull/<pr>/head for this PR. GitHub
+    occasionally never creates or loses that ref (GitHub #43663, 22 Nov 2026) while the PR and its
+    head branch are intact; without a fallback every rebase of the PR fails the same way."""
+    from .worker_sources import current
+
+    detail = (result.stderr or "") + (result.stdout or "")
+    return current() is None and f"refs/pull/{pr}/head" in detail and "find remote ref" in detail
+
+
+def _checkout_head_branch(co, p: PRInfo, head: str, branch: str) -> subprocess.CompletedProcess:
+    """Check out a GitHub PR from its head repository's branch, as gh pr checkout would from the
+    pull ref: the exact selected head on `branch`, tracking the head branch. Pushes still go only
+    where the branch claim's TAUCETI_PUSH_REMOTE says."""
+    url = _github_clone_url(p.head_owner, p.head_repo)
+    steps = [
+        ["git", "check-ref-format", "--branch", branch],
+        ["git", "check-ref-format", "--branch", p.head_ref],
+        ["git", "fetch", "--no-tags", url, "refs/heads/" + p.head_ref],
+    ]
+    for step in steps:
+        result = subprocess.run(step, cwd=co, capture_output=True, text=True, timeout=600)
+        if result.returncode:
+            return result
+    fetched = subprocess.run(["git", "rev-parse", "FETCH_HEAD"], cwd=co, capture_output=True, text=True)
+    if fetched.returncode or fetched.stdout.strip() != head:
+        return subprocess.CompletedProcess(fetched.args, 1, "", "PR head branch is not at the selected head")
+    for step in (
+        ["git", "checkout", "--force", "-B", branch, head],
+        ["git", "config", f"branch.{branch}.remote", url],
+        ["git", "config", f"branch.{branch}.merge", "refs/heads/" + p.head_ref],
+    ):
+        result = subprocess.run(step, cwd=co, capture_output=True, text=True, timeout=600)
+        if result.returncode:
+            return result
+    log(f"  #{p.number}: GitHub has no refs/pull/{p.number}/head; checked out its head branch instead")
+    return result
 
 
 def _review_claimed_elsewhere(w, candidate: Candidate) -> bool:
@@ -212,6 +353,8 @@ class RoundOpts:
     dry_run: bool
     source: str | None = None  # local directory or Git URL used read-only by a single-area roadmap PR
     authoring_profile: AuthoringProfile | None = None
+    # The unresolved default that authoring_profile was resolved from, kept for every later candidate.
+    codex_default_profile: AuthoringProfile | None = None
     # --account: the Codex account this round is REQUIRED to spend under. Checked, never switched to.
     account: str | None = None
     # The two UNDOCUMENTED review throttles (see throttle_review). 0 = off, which is the default and
@@ -225,6 +368,12 @@ class RoundOpts:
     ignore_quota: bool = False
     quota_cmd: str | None = None  # current external admission policy, including source recovery
     loop_paced: bool = False  # soft pacing handoff; never permits telemetry-outage work
+    # Offer only this landing tier's work (survey.LANDING_TIERS); multi_source walks tiers across
+    # sources. None offers every tier in order.
+    landing_tier: int | None = None
+    # Review sources found unavailable this round, shared by the per-tier copies multi_source makes
+    # (dataclasses.replace keeps this list), so the outage cutoff spans the whole round.
+    unavailable_sources: list = dataclass_field(default_factory=list)
 
     @property
     def agent_name(self) -> str:
@@ -249,6 +398,8 @@ class Worker:
     rc: RoundContext
     claims: Claims
     selection_changed: bool = False
+    # Set by round_scope: the umbrella this round's --roadmap-only names (docs/umbrellas.md), if any.
+    umbrella: UmbrellaRound | None = None
 
 
 def _bubble(stage: str, opts: RoundOpts) -> bool:
@@ -260,6 +411,18 @@ def _bubble(stage: str, opts: RoundOpts) -> bool:
 
 
 def throttle_review(sv: Survey, opts, *, now: float | None = None) -> None:
+    """Apply the review throttles (_throttle_review), never to a model-free close at the review-error cap."""
+    closing = [c for c in sv.reviewable.actionable if c.close_at_review_cap]
+    if not closing:
+        return _throttle_review(sv, opts, now=now)
+    sv.reviewable.actionable = [c for c in sv.reviewable.actionable if not c.close_at_review_cap]
+    try:
+        _throttle_review(sv, opts, now=now)
+    finally:
+        sv.reviewable.actionable = closing + sv.reviewable.actionable
+
+
+def _throttle_review(sv: Survey, opts, *, now: float | None = None) -> None:
     """Apply the two review throttles to this round's review queue, in place.
 
     UNDOCUMENTED — expert use only. `--review-min-queue N` / `--review-min-age M` (and their
@@ -331,7 +494,7 @@ def pr_focus_reason(sv: Survey, opts, pr: int) -> str:
     joined rather than raced: the first one printed is not necessarily the only reason, and hiding
     the rest would send the operator to fix the wrong thing.
 
-    A stage's `suppressed` list, `review_stuck` and
+    A stage's `suppressed` list, `review_capped` and
     `fix_waiting` are the survey's own vocabulary for "considered and passed over"; anything left
     over is either not an open PR at all, a draft, or open with genuinely nothing to do.
     """
@@ -344,8 +507,8 @@ def pr_focus_reason(sv: Survey, opts, pr: int) -> str:
             if c.pr == pr:
                 spent = f" ({c.attempts}/{c.budget} attempts spent)" if c.budget else ""
                 notes.append(f"{stage} suppressed: {c.reason}{spent}")
-    if pr in sv.review_stuck:
-        notes.append("review keeps erroring without completing a review — needs infrastructure repair")
+    if pr in sv.review_capped:
+        notes.append(f"review errored {MAX_REVIEW_ERRORS} times without completing a review; no more review rounds")
     notes += [f"fix: {why}" for n, why in sv.fix_waiting if n == pr]
     # A throttle removes a candidate silently, so without this a PR the operator named would be
     # reported as having no work at all when in fact this worker was told to hold off on it.
@@ -399,17 +562,82 @@ def focus_prs(sv: Survey, opts) -> None:
             log(f"  --pr #{pr}: {pr_focus_reason(sv, opts, pr)}")
 
 
+def target_list_prs(w, sv, stages) -> set[int]:
+    """Listed owned PRs in stages where priority can matter; never adds discovery authority.
+
+    Ordinary/native inventories already carry parsed markers. A compact GitHub survey omits
+    bodies, so only its optional mirror inventory may fill those in, joined to the same head.
+    Missing mirror coverage keeps the usual order instead of falling back to direct GitHub.
+    """
+    path = roadmap_targets()
+    if path is None:
+        return set()
+    own = {p.number: p for p in sv.open_prs if sv.owns(p) and not p.automatic_bump}
+    competing = set()
+    for stage in stages:
+        if stage not in ("rebase", "fix-ci", "fix", "review"):
+            continue
+        numbers = {c.pr for c in sv.kind(stage).actionable} & own.keys()
+        if len(numbers) > 1:
+            competing.update(numbers)
+    if not competing:
+        return set()
+    from .targets import load_targets
+
+    try:
+        targets = load_targets(path)
+    except Die as error:
+        log(f"target list: maintenance keeps its usual order ({error})")
+        return set()
+    keys = {json.dumps([item.area, item.slug], separators=(",", ":")) for item in targets.items()}
+    markers = {number: own[number].work_targets for number in competing}
+    if (
+        not hasattr(sv, "source_actor")
+        and not getattr(sv, "target_inventory_available", False)
+        and github_state_enabled()
+    ):
+        from .github_state import read
+        from .github_transport import read_context
+        from .survey import work_target_keys
+
+        try:
+            with read_context(retry=False):
+                available, rows = read(w.gh.repo, "open_prs", _optional=True)
+        except (Die, ForgeError, OSError):
+            available, rows = False, None
+        if available:
+            for row in rows or ():
+                if (
+                    isinstance(row, dict)
+                    and type(row.get("number")) is int
+                    and row["number"] in competing
+                    and row.get("headRefOid") == own[row["number"]].head_oid
+                    and isinstance(row.get("body"), str)
+                ):
+                    number = row["number"]
+                    markers[number] = tuple(set(markers[number]) | set(work_target_keys(row["body"])))
+    return {number for number, values in markers.items() if keys.intersection(values)}
+
+
 class NoEligibleWork(NoProgress):
     """Selection exhausted its candidates without launching a paid unit."""
 
 
-def round_scope(w, opts, use_fleet_focus=True):
+def round_scope(w, opts, use_fleet_focus=True, *, display=False):
+    """This round's roadmap scope (scope, global_pick, focused_round), leaving in `w.umbrella` the
+    umbrella an explicit --roadmap-only names, if any. `display` (status, the dashboard) resolves the
+    umbrella without drawing an area or failing on a broken file."""
     scope = roadmap_only()
     global_pick = focused_round = False
+    w.umbrella = None
     if getattr(opts, "prs", ()):
         scope = "any"  # explicit targets override the ambient roadmap
     else:
-        if use_fleet_focus and scope in (None, "auto"):
+        # An umbrella is an explicit choice like a pinned area, so it takes no fleet focus either:
+        # the scope stays its name, and its member areas widen the survey (Survey.covers).
+        w.umbrella = umbrella_round(w, opts, scope, display=display)
+        # A target list names its own areas, so its worker takes no fleet focus.
+        if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None:
             from .fleet_capacity import roadmap_focus
 
             focus = roadmap_focus(w.cfg.wid)
@@ -426,6 +654,64 @@ def round_scope(w, opts, use_fleet_focus=True):
     return scope, global_pick, focused_round
 
 
+def umbrella_round(w, opts, scope, *, display=False) -> UmbrellaRound | None:
+    """The umbrella `scope` names (docs/umbrellas.md), or None for an area or any other value. A round
+    that may author learns now, before any model starts, which members are roadmap areas, and draws
+    one of them unless a target list chooses among them; a round without the roadmap phase only
+    maintains the members' pull requests."""
+    umbrella = umbrella_scope(w.gh, scope, display=display)
+    if umbrella is None or display:
+        return umbrella
+    if getattr(opts, "source", None) is not None:
+        raise Die(
+            f"--source needs one roadmap area, and {scope} is an umbrella of {len(umbrella.umbrella.members)} areas"
+        )
+    if not want(opts.only, "roadmap"):
+        return umbrella
+    umbrella = replace(umbrella, current=frozenset(m.area for m in umbrella_members_now(w, umbrella)))
+    if roadmap_targets() is not None:
+        return umbrella
+    return replace(umbrella, area=random_umbrella_area(w, umbrella))
+
+
+def umbrella_members_now(w, umbrella: UmbrellaRound) -> list:
+    """The members an umbrella round may author in: those in its scope (outside --roadmap-skip) that
+    are roadmap areas now, read like random_roadmap_area reads them. Members whose roadmaps have not
+    merged are left out silently, so they are picked up when they land; NoProgress when none is left."""
+    members = umbrella.umbrella.members
+    areas = set(roadmap_areas(w.gh))
+    eligible = [m for m in members if m.area in umbrella.scope and m.area in areas]
+    name = umbrella.umbrella.name
+    if not eligible:
+        skipped = [m.area for m in members if m.area not in umbrella.scope]
+        missing = [m.area for m in members if m.area in umbrella.scope]
+        why = "; ".join(
+            part
+            for part in (
+                f"in --roadmap-skip: {', '.join(skipped)}" if skipped else "",
+                f"not roadmap areas now: {', '.join(missing)}" if missing else "",
+            )
+            if part
+        )
+        raise NoProgress(f"roadmap: no member of umbrella {name} is eligible ({why}) — nothing to work on")
+    return eligible
+
+
+def random_umbrella_area(w, umbrella: UmbrellaRound) -> str:
+    """Draw an umbrella round's member area at random by weight among umbrella_members_now: the
+    operator's own focus list, beside random_roadmap_area's Fleet focus."""
+    members = umbrella.umbrella.members
+    eligible = (
+        [m for m in members if m.area in umbrella.current] if umbrella.current else umbrella_members_now(w, umbrella)
+    )
+    area = random.choices([m.area for m in eligible], weights=[m.weight for m in eligible])[0]
+    log(
+        f"ROADMAP area: {area} (umbrella {umbrella.umbrella.name}: picked from {len(eligible)} of "
+        f"{len(members)} members)"
+    )
+    return area
+
+
 def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_survey=None) -> int:
     from .worker_sources import enabled
 
@@ -435,16 +721,23 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         return run_sources(w, opts, use_fleet_focus=use_fleet_focus)
     if "security-audit" in opts.only:
         from .activity import select
-        from .security_audit import run
+        from .security_audit import run, watch
 
         other_tasks = [task for task in opts.only if task != "security-audit"]
         if not other_tasks:
             select("security-audit")
-            return run(w.cfg, opts)  # No PR survey or general-purpose agent launcher.
+            try:
+                return run(w.cfg, opts)  # No PR survey or general-purpose agent launcher.
+            finally:
+                if not opts.dry_run:
+                    watch(w.cfg, min_commits=1)
         try:
             minimum = int(os.environ.get("TAUCETI_SECURITY_AUDIT_MIN_COMMITS", "20"))
         except ValueError:
             raise Die("TAUCETI_SECURITY_AUDIT_MIN_COMMITS must be a positive integer") from None
+        # Every round, including maintenance turns and failed audits: the cursor moves or the operator hears.
+        if not opts.dry_run:
+            watch(w.cfg, min_commits=minimum)
         # The audit and the maintenance tasks sharing this worker take turns: after a round that ran
         # the audit, the next round goes to maintenance, so a long audit backlog cannot starve bumps.
         # Any audit failure, even an unexpected one, also falls through to maintenance.
@@ -505,6 +798,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             # An expanded scan must not create per-PR hydration demand or
             # silently fall back to thousands of direct comment requests.
             cached_only=global_pick and github_state_enabled(),
+            umbrella=getattr(w, "umbrella", None),
         )
     if sv.dependency_wait:
         # Unknown global coverage is neither an empty backlog nor a failed round. Nothing is selected,
@@ -519,6 +813,11 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         # credential when the answer was an HTTP 504 from the GraphQL gateway, retried out of a round.
         why = one_line("; ".join(sv.errors)) or "the open PR query failed (GitHub API?)"
         raise NoProgress(f"{why} — aborting round, not falling through to authoring")
+    if prepared_survey is None and want(opts.only, "roadmap") and not getattr(opts, "prs", ()):
+        # The authoring limit is the account's across every project forge, not this forge's share.
+        from .account_pressure import count_account, report
+
+        report(count_account(w, {"github": sv}), sv)
 
     log(f"open PRs: {sv.status_label_line()}")
     # `--pr` scopes what this round SAYS as well as what it does. Every note below is about one named
@@ -540,35 +839,6 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             if in_scope(pr):
                 log(f"  fix #{pr}: {why}")
 
-    # Escalate every PR the worker can't review (its review keeps erroring). This fires EVERY round
-    # the condition holds — a bright-red warning so it can't be missed — and ensures one tracking issue
-    # per PR for a permanent record. These PRs neither merge nor advance toward CI's round cap, so a
-    # human must intervene; surfacing them loudly is the alternative to stranding them in silence.
-    #
-    # Two things it must not do. Under `--pr` it stays inside the target set: filing a tracking issue
-    # on GitHub for an unrelated PR is exactly the unrelated work a targeted round promises not to do,
-    # and it would repeat every round of a targeted loop. Under `--dry-run` it warns but writes
-    # nothing — neither the GitHub issue nor the local diagnostic backfill — because a dry run is how
-    # an operator inspects their setup and it is documented as acting on nothing.
-    for pr in sv.review_stuck:
-        if not in_scope(pr):
-            continue
-        n_err = w.counters.read(f"review-err-{pr}")
-        warn_red(
-            f"PR #{pr}: review has ERRORED {n_err}x without completing a review — the worker cannot "
-            f"review it. Needs infrastructure repair. {source_pull_url(pr)}"
-        )
-        if opts.dry_run:
-            log(f"[dry-run] would open/refresh the tracking issue for #{pr}")
-            continue
-        head = next((item.head_oid for item in sv.open_prs if item.number == pr), "")
-        retained = read_review_failure(w.cfg.state, pr)
-        if not retained:
-            retained = recover_review_failures(w.cfg.state, w.cfg.logdir, worker=w.cfg.wid, pr=pr, head=head)
-        diagnostic = public_review_failure(retained)
-        reason = f"its review has errored {n_err} times without completing a review"
-        w.gh.ensure_stuck_issue(pr, reason, diagnostic)
-
     if global_pick:
         counts = ", ".join(
             f"{stage}={len(sv.kind(stage).actionable)}" for stage in round_stages(opts) if want(opts.only, stage)
@@ -588,14 +858,21 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         if stage in ("review", "overlap-scan", "overlap-fix"):
             continue
         candidates = sv.kind(stage).actionable
-        sv.kind(stage).actionable = spread_candidates(candidates)
+        sv.kind(stage).actionable = (
+            age_spread(candidates) if stage in ("rebase", "fix-ci", "fix") else spread_candidates(candidates)
+        )
+    _apply_build_affinity(w, sv, opts)
 
     # The undocumented review throttles, off unless an expert asked for them. Applied here rather than
     # in survey() so they steer only what this round PICKS: the survey (and so `status`, the dashboard,
     # and every other stage) keeps reporting the queue as it really is. Skipped outright when this
     # worker isn't reviewing anyway, so a `--only fix` round never logs a review it was not going to do.
     if want(opts.only, "review"):
-        throttle_review(sv, opts)
+        # multi_source offers one prepared survey once per landing tier; throttle its queue once,
+        # or each pass would judge the queue depth the previous pass already reduced.
+        if not getattr(sv, "_review_throttle_applied", False):
+            throttle_review(sv, opts)
+            sv._review_throttle_applied = True
         stamp = time.time()
         affinity_present = any(
             c.preferred_reviewer and c.ready_at is not None and max(0.0, stamp - c.ready_at) < REVIEW_AFFINITY_GRACE_S
@@ -638,12 +915,48 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     # still runs.
     declined: list[tuple[str, int]] = []
     claim_collision = False
+    unavailable_sources = getattr(opts, "unavailable_sources", None)
+    if unavailable_sources is None:
+        unavailable_sources = []  # option objects without the field count for this call only
+    elif prepared_survey is None and use_fleet_focus:
+        # The outer round. multi_source clears it once for all of its tiers, and the unfocused
+        # fallback keeps the focused attempt's count.
+        unavailable_sources.clear()
     from .state_repair import retry_key
 
     unknown_area = unknown_area_prs(sv)
-    for stage, c in cascade(sv, [stage for stage in round_stages(opts) if want(opts.only, stage)]):
+    stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
+    for stage, c in cascade(
+        sv,
+        stages,
+        target_list_prs(w, sv, stages),
+        tier=getattr(opts, "landing_tier", None),
+        review_first=os.environ.get("TAUCETI_REVIEW_FIRST") == "1",
+    ):
         if not opts.dry_run and c.pr and w.counters.read(retry_key(c.pr, c.head)) > time.time():
             w.selection_changed = True
+            continue
+        if stage == "fix" and not opts.dry_run and c.pr and c.pr not in bump_prs(sv) and _fix_cap_spent(w, c):
+            p = next((p for p in sv.open_prs if p.number == c.pr), None)
+            if not p or not owns_pr(sv, p):
+                continue  # someone else's PR at the cap: no more fix rounds, and no reads to find that out
+        if not opts.dry_run and c.pr and peer_claims.hinted(_claim_scope(w), stage, c.pr, c.head, unavailable=True):
+            log(f"Global PR work: {stage} #{c.pr} source recently unavailable on this host — selecting other work")
+            w.selection_changed = True
+            continue
+        if (
+            stage == "review"
+            and not opts.dry_run
+            and peer_claims.diff_guarded(_claim_scope(w), c.pr, c.head)
+            and not any(p.number == c.pr and p.build_success for p in sv.open_prs)
+        ):
+            # The engine declined this head on the diff guards and would again: no work, not a
+            # passing collision. A green build at the head lifts the guards in the engine, so it does here.
+            continue
+        if not opts.dry_run and c.pr and peer_claims.hinted(_claim_scope(w), stage, c.pr, c.head):
+            log(f"Global PR work: {stage} #{c.pr} recently found claimed by a peer — skipping before fresh PR reads")
+            claim_collision = True
+            declined.append((stage, c.pr))
             continue
         if stage == "review" and not opts.dry_run and _review_claimed_elsewhere(w, c):
             log(f"Global PR work: review #{c.pr} claimed by a peer — skipping before fresh PR reads")
@@ -669,8 +982,25 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         if c.pr in unknown_area:
             log(f"roadmap {sv.roadmap_only}: no in-area PR work left; trying {stage} #{c.pr} (unknown area)")
         collisions_before = getattr(getattr(w, "claims", None), "collisions", 0)
-        rc = dispatch(stage, w, sv, c, opts)
-        claim_collision |= getattr(getattr(w, "claims", None), "collisions", 0) > collisions_before
+        w.review_claimed_by_peer = False
+        try:
+            rc = dispatch(stage, w, sv, c, opts)
+        except ReviewSourceUnavailable as error:
+            # One PR's source failing to fetch says nothing about the rest: spare peers the same
+            # attempt and move on. Repeated failures in one round look like an outage; back off.
+            peer_claims.note(_claim_scope(w), stage, c.pr, c.head, unavailable=True)
+            unavailable_sources.append((stage, c.pr))
+            if len(unavailable_sources) >= MAX_UNAVAILABLE_SOURCES:
+                raise
+            log(f"{error}; selecting other work")
+            w.selection_changed = True
+            declined.append((stage, c.pr))
+            continue
+        collided = getattr(getattr(w, "claims", None), "collisions", 0) > collisions_before
+        if rc is None and not opts.dry_run and (collided or w.review_claimed_by_peer):
+            # Spare every other worker on the host the fresh reads that found this collision.
+            peer_claims.note(_claim_scope(w), stage, c.pr, c.head)
+        claim_collision |= collided
         if rc is not None:
             return rc  # performed (or dry-run); else (None) claimed-elsewhere → try next candidate
         declined.append((stage, c.pr))
@@ -694,10 +1024,13 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             )
         if global_pick:
             log("No available maintenance or reviews; proceeding to roadmap authoring")
-            if scope in (None, "auto") and not opts.dry_run:
+            if scope in (None, "auto") and not opts.dry_run and roadmap_targets() is None:
                 sv.roadmap_only = random_roadmap_area(w, focus=[])
                 log(f"Authoring roadmap: {sv.roadmap_only} (selected after existing PR work)")
-        rc = dispatch("roadmap", w, sv, Candidate(0, "", sv.roadmap_only), opts)
+        # An umbrella round authors in its drawn member; under a target list the list chooses.
+        umbrella = getattr(sv, "umbrella", None)
+        area = umbrella.area if umbrella is not None and umbrella.area else sv.roadmap_only
+        rc = dispatch("roadmap", w, sv, Candidate(0, "", area), opts)
         if rc is not None:
             return rc
 
@@ -740,7 +1073,11 @@ PROGRESS_GUARDED = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
 # Stages whose agent edits the checkout. `review` and `progress` do not, and a bubble round works
 # inside the container, so the host checkout would say nothing about it either way.
 FILE_CHANGE_STAGES = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
+# Stages whose pushes the worker labels `self-tested` itself; automatic bumps use bump_attestation.
+SELF_TESTED_STAGES = {"rebase", "fix", "fix-ci", "lint-repair", "roadmap"}
 _MAX_CHANGED_FILES = 25
+# Source-preparation failures one round absorbs before backing off as a probable outage.
+MAX_UNAVAILABLE_SOURCES = 3
 
 
 def _checkout_head(cfg: Config) -> str | None:
@@ -818,14 +1155,14 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
 def _open_pr_numbers(w: Worker) -> set[int] | None:
     try:
         return {p["number"] for p in w.gh.pr_list(["number"], state="open")}
-    except GitHubError:
+    except (GitHubError, ForgeError):
         return None
 
 
 def _progress_snapshot(w: Worker, c: Candidate) -> dict | None:
     try:
         return _progress_snapshot_direct(w, c)
-    except (GitHubError, GitHubUnavailable, OSError):
+    except (GitHubError, GitHubUnavailable, ForgeError, OSError):
         return None
 
 
@@ -912,6 +1249,28 @@ def _description_repaired(w: Worker, c: Candidate, pre: dict, st: dict) -> bool 
     return repair(c.pr, pre["edited"], pre["ncomments"]) if repair else False
 
 
+def _published_branch_pr(w: Worker, c: Candidate, pre: dict) -> bool:
+    """Whether a branch this round published heads a new open PR carrying a tauceti-target marker.
+
+    git-safe-push records each branch a roadmap round pushes (`published_branches`), so the PR it
+    opened is one narrow head lookup away. That answer does not depend on listing every open PR,
+    which on a large source is many pages long and fails whenever any page does. False means only
+    that this lookup found nothing; the caller still compares the open PR listings."""
+    progress = getattr(c, "progress", None) or pre
+    owner = str(progress.get("published_owner") or "")
+    if not owner:
+        return False
+    before = pre.get("prs") or set()
+    for branch in sorted(progress.get("published_branches") or {}):
+        number = w.gh.pull_for_head(owner, branch)
+        if number is None or number in before:
+            continue
+        view = w.gh.pr_view(number, ["body"])
+        if view is not None and TARGET_MARKER_RE.search(view.get("body") or ""):
+            return True
+    return False
+
+
 def _progressed(w: Worker, c: Candidate, pre: dict | None) -> bool | None:
     # This post-spend acknowledgement can run before the write's webhook arrives.
     # Ordinary surveys still use the freshest mirrored data without age gates.
@@ -920,7 +1279,7 @@ def _progressed(w: Worker, c: Candidate, pre: dict | None) -> bool | None:
     try:
         with read_context(fresh=True, direct=True, retry=False):
             return _progressed_direct(w, c, pre)
-    except (GitHubError, GitHubUnavailable, OSError):
+    except (GitHubError, GitHubUnavailable, ForgeError, OSError):
         return None
 
 
@@ -928,7 +1287,8 @@ def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None
     """True if the round left an observable mark (push / new PR / new issue-or-review comment).
     Missing evidence stays unknown; it never becomes an admission dependency."""
     if pre is None:
-        return None
+        # A roadmap round's own published branch still identifies its PR without a baseline.
+        return True if not c.pr and getattr(c, "progress", None) and _published_branch_pr(w, c, {}) else None
     if c.pr:
         if pre.get("published"):
             return True
@@ -949,6 +1309,8 @@ def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None
             # taken after the branch claim; unclaimed work stays unattributed.
             return True if pre.get("claimed_bubble") else None
         return False
+    if _published_branch_pr(w, c, pre):
+        return True
     now = _open_pr_numbers(w)
     if now is None:
         return None
@@ -999,7 +1361,7 @@ def raise_on_account_mismatch(cfg: Config, account: str | None, work_model: str,
         raise Die(f"{where}: {problem}")
 
 
-def _selected_pr_matches(stage: str, c: Candidate, live) -> bool | None:
+def _selected_pr_matches(stage: str, c: Candidate, live, *, explicit=False) -> bool | None:
     if live is None:
         return None
     if live.get("state") != "OPEN" or live.get("isDraft") or live.get("headRefOid") != c.head:
@@ -1007,13 +1369,18 @@ def _selected_pr_matches(stage: str, c: Candidate, live) -> bool | None:
             f"  {stage} #{c.pr}: selected {c.head[:12]}, current {(live.get('headRefOid') or '')[:12]} — selecting other work"
         )
         return False
+    from .build_resources import queue_owned
+
+    if not explicit and queue_owned(live.get("labels")):
+        log(f"  {stage} #{c.pr}: merge queue owns this PR; skipping ordinary maintenance")
+        return False
     paused = {"hold", "wip", "human", "on-hold"}
     if stage != "review":
         paused |= {"keep", "do-not-close"}
     return not ({str(label.get("name", "")).lower() for label in live.get("labels", [])} & paused)
 
 
-def _still_actionable(stage: str, w: Worker, sv: Survey, c: Candidate) -> bool | None:
+def _still_actionable(stage: str, w: Worker, sv: Survey, c: Candidate, *, explicit=False) -> bool | None:
     from tauceti_tools.forge import GITHUB, RepositoryRef
 
     if not c.pr and stage in ("roadmap",):
@@ -1040,15 +1407,15 @@ def _still_actionable(stage: str, w: Worker, sv: Survey, c: Candidate) -> bool |
     try:
         # Fix selection must be current; unrelated discovery retains its existing mirror/cache policy.
         with read_context(fresh=True, direct=True, retry=False) if stage == "fix" else contextlib.nullcontext():
-            return _still_actionable_direct(stage, w, sv, c)
-    except (GitHubError, GitHubUnavailable, OSError):
+            return _still_actionable_direct(stage, w, sv, c, explicit=explicit)
+    except (GitHubError, GitHubUnavailable, ForgeError, OSError):
         if stage != "fix":
             raise
         log(f"  fix #{c.pr}: current review read unavailable; retaining normal checkout and agent investigation")
         return None
 
 
-def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate) -> bool | None:
+def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *, explicit=False) -> bool | None:
     """Re-read THIS PR's review state live and confirm the candidate the survey chose still stands.
 
     The survey triages on cached comment reads keyed to each PR's `updatedAt` (see
@@ -1092,6 +1459,8 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate) ->
                 or live.get("isDraft")
                 or live.get("baseRefName") != os.environ.get("TAUCETI_BASE_BRANCH", "main")
             ):
+                return False
+            if _selected_pr_matches(stage, c, live, explicit=explicit) is not True:
                 return False
             labels = {str(label.get("name", "")).lower() for label in live.get("labels", [])}
             if labels & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}:
@@ -1143,7 +1512,7 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate) ->
         from .state_repair import repair_selected
 
         repair_selected(w, c, live.get("headRefOid") or "")
-    matches = _selected_pr_matches(stage, c, live)
+    matches = _selected_pr_matches(stage, c, live, explicit=explicit)
     if matches is not True:
         return matches if stage == "fix" else False
     if stage == "review" and getattr(c, "partial_history", False):
@@ -1229,7 +1598,7 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
     if stage == "rebase" and not rebase_key:
         raise Die("rebase candidate has no selected retry budget; survey it again")
     keys = {
-        "review": (f"review-err-{pr}",),
+        "review": (f"review-err-{pr}", review_error_key(pr)),
         "fix": (f"fix-{pr}-{head}",),
         "fix-ci": (f"ci-{pr}-{head}", f"ci-pr-{pr}"),
         "rebase": (rebase_key,),
@@ -1341,6 +1710,33 @@ BUBBLE_WORK_REFUSED = (
 )
 
 
+# Host agent rounds whose preparation can end in BuildCacheWait, by the commit they prepare.
+CACHE_WAIT_PR_STAGES = {"fix", "fix-ci", "rebase", "bump", "lint-repair"}
+CACHE_WAIT_MAIN_STAGES = {"roadmap", "overlap-fix"}
+
+
+def _build_cache_deferral(stage: str, c: Candidate) -> dict | None:
+    """A host-wide wait another round recorded for this candidate's commit (build_cache_wait)."""
+    from . import build_cache_wait
+
+    if stage in CACHE_WAIT_PR_STAGES and c.pr and c.head:
+        return build_cache_wait.deferral(c.head, stage=stage)
+    if stage in CACHE_WAIT_MAIN_STAGES:
+        return build_cache_wait.deferral(scope="main")
+    return None
+
+
+def roadmap_round_target(sv, c) -> str:
+    """What a roadmap round's log line and runtime status name as its target; an umbrella round also
+    names its umbrella, and leaves the area to a target list when one chooses it."""
+    umbrella = getattr(sv, "umbrella", None)
+    if umbrella is None:
+        return f"new PR (area: {c.reason or 'any'})"
+    if umbrella.area is None:
+        return f"new PR (umbrella {umbrella.umbrella.name})"
+    return f"new PR (area: {umbrella.area}, umbrella {umbrella.umbrella.name})"
+
+
 def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -> int | None:
     """Perform one stage. Return its rc, or None to decline this candidate and try another.
 
@@ -1360,6 +1756,19 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # private copy per round. Until Bubble rounds see the host's read-only shared views,
         # they do not run. Review only greps a shared, read-only Mathlib source.
         raise NoProgress(BUBBLE_WORK_REFUSED)
+    if (waiting := _build_cache_deferral(stage, c)) is not None:
+        commit = str(waiting.get("commit", ""))[:12]
+        if stage != "roadmap":
+            target = f" #{c.pr}" if c.pr else ""
+            log(f"  {stage}{target}: waiting for a build cache for {commit}; selecting other work")
+            return None
+        # Roadmap is the last candidate: wait visibly rather than report that nothing was eligible.
+        raise BuildCacheWait(
+            f"waiting-build-cache: main {commit} has no published TauCeti cache with its dependencies yet "
+            "(another round on this host is waiting on it); roadmap deferred",
+            retry_at=waiting.get("retry_at"),
+            commit=str(waiting.get("commit", "")),
+        )
     from .github_outbox import pending_for
 
     if (
@@ -1372,19 +1781,22 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         return None
     from .build_resources import queue_owned
 
+    explicit = c.pr in (getattr(opts, "prs", ()) or ())
     selected = next((p for p in getattr(sv, "open_prs", ()) if p.number == c.pr), None) if c.pr else None
-    if (
-        selected is not None
-        and queue_owned(getattr(selected, "labels", ()))
-        and c.pr not in (getattr(opts, "prs", ()) or ())
-    ):
+    if selected is not None and queue_owned(getattr(selected, "labels", ())) and not explicit:
         log(f"{stage} #{c.pr}: merge queue owns this PR; skipping ordinary maintenance")
         return None
     os.environ["TAUCETI_GITHUB_PR"] = str(c.pr or "")
+    from .worker_sources import activity_repository
+
+    # Activity receipts (push hook, admissions) key the PR by its forge.
+    os.environ["TAUCETI_GITHUB_REPOSITORY"] = activity_repository()
     _check_stage_read_quota(stage)
     os.environ["TAUCETI_GITHUB_PHASE"] = stage
     if stage == "fix" and c.final_resolution and w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS:
-        return _close_spent_pr(w, sv, c)
+        return _close_spent_pr(w, sv, c, explicit=explicit)
+    if stage == "review" and c.close_at_review_cap:
+        return _close_review_capped_pr(w, sv, c, explicit=explicit)
     profile = _effective_authoring_profile(opts) if stage != "review" else None
     kiro_probe_profile = profile
     if stage == "review" and opts.work_model == "kiro":
@@ -1394,7 +1806,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     # Preflight the host agent binary. A host round shells out to `codex`/`claude`/`pi`; if that binary
     # has slipped off the worker's PATH (an npm reinstall relocating codex is the case that bit us), the
     # review engine rejects `--reviewer codex` and do_review counts it as a PER-PR review error — so a
-    # machine-wide outage marches PRs one-by-one to the "needs a human" escalation cap. Catch it HERE,
+    # machine-wide outage marches PRs one-by-one to the review-error cap, which closes them. Catch it HERE,
     # before launch, as a loud self-healing pause (NoProgress ⇒ backoff, no counter bump): every PR
     # would hit the identical failure, so it must not be charged to any single PR's error budget.
     # A default Codex authoring round also makes its read-only entitlement probe on the host before
@@ -1422,9 +1834,19 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         raise_on_account_mismatch(w.cfg, opts.account, opts.work_model, stage)
     # Last free check before the entitlement probe can spend a provider request. Everything above this line is local (a binary on PATH, the
     # configured account), so it stays ahead of a network read that only matters if we get this far.
-    actionable = _still_actionable(stage, w, sv, c)
+    actionable = _still_actionable(stage, w, sv, c, explicit=explicit)
     if actionable is False:
         return None
+    # Count only a fix confirmed against the live scoreboard: a partial-history candidate is let
+    # through to investigate without one, so it says nothing about whether review sent this head back.
+    if (
+        stage == "fix"
+        and actionable is True
+        and not c.partial_history
+        and c.pr not in bump_prs(sv)
+        and _fix_cap_reached(w, c)
+    ):
+        return _close_capped_pr(w, sv, c, explicit=explicit)
     from .claude_api import admission_failure
     from .fleet_capacity import admission_reason
 
@@ -1434,6 +1856,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # Resolve Sol/Luna before the banner and before opening the authoring checkout. The probe is
         # checkout-independent and the selected profile is then consumed exactly once by either backend.
         opts.authoring_profile = resolve_codex_model_access(w.cfg, profile)
+        opts.codex_default_profile = profile
     if needs_kiro_probe:
         # `--list-models` is authenticated but sends no model prompt. Require
         # the exact pin before entering either backend; Kiro Auto is never a
@@ -1462,7 +1885,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     if c.pr:
         what = f"PR #{c.pr}  {source_pull_url(c.pr)}"
     elif stage == "roadmap":
-        what = f"new PR (area: {c.reason or 'any'})"
+        what = roadmap_round_target(sv, c)
     elif stage == "progress":
         what = c.reason or "roadmap progress report"
     else:
@@ -1481,7 +1904,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
 
     select(stage)
     report_runtime("running", phase=stage, target=what, detail=detail, next_action_at=None)
-    claimed_baseline = stage == "fix" or bubble and c.pr and stage in FILE_CHANGE_STAGES
+    claimed_baseline = stage in {"fix", "rebase"} or bubble and c.pr and stage in FILE_CHANGE_STAGES
     pre = _progress_snapshot(w, c) if stage in PROGRESS_GUARDED and not claimed_baseline else None
     c.progress = pre
     if pre is not None:
@@ -1489,6 +1912,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs
         )
     pre_head = _checkout_head(w.cfg) if (stage in FILE_CHANGE_STAGES and not bubble) else None
+    # Receipts this round's agent left are at least this new (see self_tested_label).
+    round_started = time.time()
     # Fresh candidate/claim reads can exhaust a bucket after the initial dispatch preflight.
     _check_stage_read_quota(stage)
     from .budget import BudgetError
@@ -1511,7 +1936,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             if not api_mode():
                 raise
             raise admission_failure(str(error)) from None
-        rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
+        codex_default = getattr(opts, "codex_default_profile", None) if profile else None
+        try:
+            rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
+        finally:
+            if codex_default is not None:
+                note_codex_round_rejection(w.cfg, codex_default, opts.authoring_profile)
     if c.pr and stage in FILE_CHANGE_STAGES:
         pre = c.progress
         if pre is not None:
@@ -1545,6 +1975,18 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 progress = True
         except Exception as error:  # noqa: BLE001 - an attestation problem must not fail the round
             log(f"  {stage} #{c.pr}: self-tested attestation failed ({one_line(str(error))}); ordinary CI continues")
+    if stage in SELF_TESTED_STAGES and not bubble and not opts.dry_run:
+        # `self-tested` persists across pushes; the worker also labels each head the round
+        # published, in case the agent did not, once it has checked the live head, this round's
+        # verification receipt for exactly that commit, and the change's eligibility
+        # (self_tested_label).
+        try:
+            from .self_tested_label import label_round_pushes
+
+            for number, outcome in label_round_pushes(w, c, stage, round_started):
+                log(f"  {stage}{f' #{number}' if number else ''}: self-tested: {outcome}")
+        except Exception as error:  # noqa: BLE001 - a labelling problem must not fail the round
+            log(f"  {stage}: self-tested labelling failed ({one_line(str(error))}); ordinary CI continues")
     if rc == 0 and stage in PROGRESS_GUARDED and progress is None:
         from .activity import observation
 
@@ -1570,7 +2012,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         with contextlib.suppress(Exception):
             from .fleet_events import emit
 
-            emit("pr_activity", repository=TAUCETI, pr=c.pr, activity=stage, head_sha=c.head)
+            emit("pr_activity", repository=activity_repository(), pr=c.pr, activity=stage, head_sha=c.head)
     return rc
 
 
@@ -1590,11 +2032,14 @@ def do_overlap_fix(w, sv, c, opts, bubble):
 
 
 def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool) -> int | None:
+    from . import review_app
     from .github_transport import blocked_since
 
+    app_env = None
     github_started = time.time()
     pr, head = c.pr, c.head
     reviewers = opts.work_model
+    strict_file_flags = claude_review_file_flags(reviewers)
     if reviewers in ("auto", ""):
         raise Die("review needs a concrete reviewer model (resolve --agent / quota first)")
     errkey = f"review-err-{pr}"
@@ -1632,19 +2077,28 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             km = _kiro_review_model(reviewers)
             from .retention import review_workspace
 
+            # A share of GitHub reviews publishes as the review App, a second GitHub identity with
+            # its own comment limit; the engine otherwise runs as the account. The scoreboard keeps
+            # the account as its submitter, so reviewer affinity still matches.
+            repository = getattr(w.gh, "review_repository", w.gh.repo)
+            if review_app.routes(repository, pr):
+                app_env = review_app.engine_overrides()
+                log(f"  review #{pr}: publishing as {app_env[review_app.LOGIN_ENV]}")
             with review_workspace(w.cfg) as scratch:
                 rc = run_to_logfile(
                     [
                         *runtime.command(),
                         str(pr),
+                        *review_roadmap(w.cfg),
                         "--repo",
-                        getattr(w.gh, "review_repository", w.gh.repo),
+                        repository,
                         "--workdir",
                         str(scratch),
                         "--store",
                         str(w.cfg.store_dir),
                         "--post",
                         "--no-sync",
+                        *strict_file_flags,
                         "--reviewer",
                         reviewers,
                         *(["--auth", "api"] if os.environ.get("TAUCETI_CLAUDE_BILLING") == "api" else []),
@@ -1653,14 +2107,20 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                         *(["--claude-model", claude_model] if claude_model else []),
                         *(["--codex-model", cm] if cm else []),
                         *(["--kiro-model", km] if km else []),
+                        *(["--submitted-by", review_publisher()] if app_env else []),
                     ],
                     logf,
                     f"review #{pr}",
+                    **({"env_overrides": app_env} if app_env else {}),
                 )
         log(f"  review #{pr}: engine rc={rc}")
         from .claude_api import check_result
 
         check_result(rc)
+        if rc == REVIEW_PUBLICATION_SUPERSEDED_EXIT:
+            log(f"  review #{pr}: newer publication superseded this saved output")
+            w.rs.bust(pr)
+            return None
         if rc == REVIEW_HEAD_CHANGED_EXIT:  # Review command: head changed before any review/inference.
             from .state_repair import repair_selected
 
@@ -1676,6 +2136,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             return None
         if rc == EX_CLAIM_COLLISION:  # Review engine: another run already owns this head; no inference or verdict.
             log(f"  review #{pr}: claimed by a peer — selecting other work")
+            w.review_claimed_by_peer = True
             return None
         if rc in (85, 86):
             reason = "publisher/record repair" if rc == 86 else "publication retry"
@@ -1688,7 +2149,9 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
 
             w.counters.write(retry_key(pr, head), int(time.time() + MAX_RETRY_AFTER) + 1)
             w.rs.bust(pr)
-            raise NoProgress(f"review #{pr}: source preparation unavailable before inference — not charged to the PR")
+            raise ReviewSourceUnavailable(
+                f"review #{pr}: source preparation unavailable before inference — not charged to the PR"
+            )
         if rc == 0:
             # Both changed and unchanged success prove the review is published.
             w.counters.write(errkey, 0)
@@ -1697,6 +2160,9 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                 result = json.loads(result_file.read_text())
             except (OSError, ValueError):
                 result = None
+            if isinstance(result, dict) and result.get("head_sha") == head and result.get("outcome") == "diff-guard":
+                log(f"  review #{pr}: head fails the PR-level diff guards; peers skip it until a push")
+                peer_claims.note_diff_guard(_claim_scope(w), pr, head)
             if isinstance(result, dict) and result.get("head_sha") == head and result.get("changed") is False:
                 log(f"  review #{pr}: published verdict unchanged — selecting other work")
                 record = getattr(w.counters, "record_unchanged_review", None)
@@ -1736,16 +2202,21 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                 w.counters.incr(f"review-contest-{pr}")
                 w.counters.incr(f"review-contest-{pr}-{c.contest}")
             w.rs.bust(pr)
-        elif blocked_since(github_started):
+        elif blocked_since(github_started) or (app_env and review_app.blocked_since(github_started)):
             raise NoProgress(f"review #{pr}: GitHub API exhausted — waiting for reset, not charged to the PR")
+        elif rc == 2 and strict_file_flags:
+            raise NoProgress(
+                f"review #{pr}: Review command rejected the required Claude file-route configuration; "
+                "update the configured Review runtime — machine-wide, not charged to the PR"
+            )
         elif rc == REVIEW_PROVIDER_DOWN_EXIT:
             # The engine stopped because the reviewer's provider is unusable — a revoked credential or
             # an exhausted subscription window — and it deliberately posted nothing (TauCetiReview#117).
             # That is MACHINE-WIDE in the same sense as an archive service outage: the next
             # PR the loop picks would abort identically, so charging it to whichever PR happened to be
-            # this round's candidate is charging a PR for someone else's outage. Three of them strand
-            # that PR at MAX_REVIEW_ERRORS: dropped from review candidacy and given a public "Review
-            # stuck" issue, for a condition it had nothing to do with. The round checks availability
+            # this round's candidate is charging a PR for someone else's outage. Enough of them bring
+            # that PR to MAX_REVIEW_ERRORS, where it is closed or dropped from review candidacy, for a
+            # condition it had nothing to do with. The round checks availability
             # before it launches, but a provider can go down between that check and the review, or during
             # it — and a worker running --ignore-quota keeps working through the soft blocks either side
             # of that, so it meets the case often. Warn loudly and back off instead.
@@ -1760,6 +2231,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             if not runtime_snapshot().get("failure_reason"):
                 report_failure(f"review #{pr} exited with status {rc}", code=rc)
             w.counters.incr(errkey)
+            w.counters.write(review_error_key(pr), int(time.time()))  # starts the retry back-off
             failure = runtime_snapshot()
             record_review_failure(
                 w.cfg.state,
@@ -1898,7 +2370,7 @@ def _do_fixlike(
 
     `charged` names the per-PR counters the caller already spent, so a provider outage can hand them
     back (see _refund_infra_failure)."""
-    from .build_resources import MaintenanceStop, queue_owned
+    from .build_resources import CLOSED_BY_AGENT, MaintenanceStop, closed_by_round, queue_owned
 
     pr, head = c.pr, c.head
     p = next((x for x in sv.open_prs if x.number == pr), None)
@@ -1958,7 +2430,8 @@ def _do_fixlike(
             w.counters.write(key, max(0, w.counters.read(key) - 1))
         return None
 
-    if label == "fix" or bubble:
+    current_labels = getattr(p, "labels", ())
+    if label in {"fix", "rebase"} or bubble:
         c.progress = _progress_snapshot(w, c)
         live = None
         if c.progress and all(key in c.progress for key in ("isDraft", "labels", "state")):
@@ -1969,16 +2442,18 @@ def _do_fixlike(
             try:
                 with read_context(fresh=True, direct=True, retry=False):
                     live = w.gh.pr_view(pr, ["headRefOid", "isDraft", "state", "labels"])
-            except (GitHubError, GitHubUnavailable, OSError):
+            except (GitHubError, GitHubUnavailable, ForgeError, OSError):
                 pass
         # Unknown optional reads keep the checkout/agent path running. Known
         # changes release ownership immediately, before caches or model calls.
-        if _selected_pr_matches(label, c, live) is False:
+        if _selected_pr_matches(label, c, live, explicit=explicit) is False:
             if live and (live.get("headRefOid") != c.head or live.get("state") != "OPEN" or live.get("isDraft")):
                 from .state_repair import repair_selected
 
                 repair_selected(w, c, live.get("headRefOid") or "")
             return decline_repair()
+        if live is not None and isinstance(live.get("labels"), list):
+            current_labels = [str(item.get("name", "")) for item in live["labels"]]
         if bubble and c.progress is not None:
             c.progress["claimed_bubble"] = bool(held)
 
@@ -1995,10 +2470,8 @@ def _do_fixlike(
             for key in charged:
                 w.counters.write(key, max(0, w.counters.read(key) - 1))
             return None
-    # Labels and branch come from the survey; local scope never fetches them (CI's lint-scope.sh does).
-    policy = scope_policy(
-        getattr(p, "labels", ()), p.head_ref, bump=label == "bump" or getattr(p, "automatic_bump", False)
-    )
+    # Prefer the selected PR's live labels; incomplete optional reads retain survey policy.
+    policy = scope_policy(current_labels, p.head_ref, bump=label == "bump" or getattr(p, "automatic_bump", False))
     os.environ["TAUCETI_VERIFY_POLICY"] = policy
     # Shared Mathlib follows the round's purpose: a rebase prepares main's Mathlib, which the
     # branch is about to move to, and a bump may use the next Mathlib it pins.
@@ -2060,7 +2533,9 @@ def _do_fixlike(
         PR=pr,
         HEAD=head,
         CLOSE_AUTHORITY=(
-            "You may close this PR only while its live author is the authenticated account on this source forge."
+            "You may close this PR only while its live author is the authenticated account on this source forge"
+            + _adopted_authors_note(sv)
+            + "."
             if may_close
             else "You may NOT close this PR: it is not your authored PR or has a special repair scope."
         ),
@@ -2124,8 +2599,10 @@ def _do_fixlike(
         # In-process routing: a Forgejo round reaches its own runtime's shim, never
         # whichever gh happens to be first on PATH.
         chk = gh_run(["gh", "pr", "checkout", str(pr), "--force", *unique], cwd=co)
+        if chk.returncode and _pull_ref_missing(chk, pr):
+            chk = _checkout_head_branch(co, p, head, unique[1] if unique else p.head_ref)
         if chk.returncode:
-            detail = ((chk.stderr or "") + (chk.stdout or "")).strip()[-200:]
+            detail = ends((chk.stderr or "") + (chk.stdout or ""), 200)
             log(f"  {label} #{pr}: gh pr checkout failed — skipping this attempt ({detail})")
             report_failure(f"{label} #{pr}: gh pr checkout failed: {detail or 'no diagnostic'}", code=1)
             return 1
@@ -2147,6 +2624,7 @@ def _do_fixlike(
         push_scope = current_round_id() or os.urandom(16).hex()
         scoped_push_marker = f"refs/tauceti/published/scope/{push_scope}/{p.head_ref.removeprefix('refs/heads/')}"
         scoped_published_before = _rev(co, scoped_push_marker)
+        agent_started = time.time()
         try:
             with (
                 environment(TAUCETI_PUSH_SCOPE=push_scope),
@@ -2175,6 +2653,19 @@ def _do_fixlike(
                     if c.progress is None:
                         c.progress = {}
                     c.progress["published"] = published_after
+        from . import build_affinity
+
+        if label in {"fix", "fix-ci", "rebase"} and build_affinity.built_since(w.cfg.state, agent_started):
+            # The agent built from this worker's checkout, so its Lake store now holds the PR's modules.
+            build_affinity.note_builder(_claim_scope(w), pr, w.cfg.wid)
+    if rc == 0 and closed_by_round(c) or stop.outcome and rc in STOPPED_AGENT_CODES:
+        # The agent closed its own PR (verified supersession or final resolution): a completed
+        # round with its own outcome, whether it exited by itself or was stopped after closing.
+        # Any other exit after a closure (a crash, incomplete cleanup) keeps its failure.
+        from .activity import observation
+
+        observation(CLOSED_BY_AGENT)
+        rc = 0
     if rc == 0:
         w.rs.bust(pr)
     elif not foreign:
@@ -2182,6 +2673,10 @@ def _do_fixlike(
         # provider later fails. Do not turn its scope into repeated paid tasks.
         _refund_infra_failure(w, c, label, charged)  # raises NoProgress when the provider was at fault
     return rc
+
+
+# How an agent ends when MaintenanceStop cancels it: SIGTERM, or SIGKILL after the grace period.
+STOPPED_AGENT_CODES = frozenset({-signal.SIGTERM, -signal.SIGKILL, 128 + signal.SIGTERM, 128 + signal.SIGKILL})
 
 
 # Appended to the last per-head repair prompt of an owned PR (see _progressed_direct for the rule).
@@ -2196,24 +2691,141 @@ FINAL_ATTEMPT_INSTRUCTION = (
 )
 
 
-def _close_spent_pr(w, sv, c) -> int | None:
+def _adopted_authors_note(sv) -> str:
+    """Name adopted Forgejo authors in a close authority, so the agent's live check matches `owns`."""
+    repository = getattr(sv, "source_repository", None)
+    if repository is None or repository.forge.kind != "forgejo":
+        return ""
+    from .source_identity import adopted_author_ids
+
+    ids = sorted(adopted_author_ids())
+    if not ids:
+        return ""
+    listed = ", ".join(str(i) for i in ids)
+    return f", or a PR from a branch of this repository whose live author has Forgejo user ID {listed}"
+
+
+def _close_spent_pr(w, sv, c, *, explicit=False) -> int | None:
     """Retire an owned, still-blocked head after its existing repair attempts; no model call."""
+    if w.counters.read(f"fix-{c.pr}-{c.head[:12]}") < MAX_FIX_ATTEMPTS:
+        return None
+    return _close_owned_pr(
+        w,
+        sv,
+        c,
+        explicit=explicit,
+        detail="closing owned PR after spent repair attempts",
+        comment=f"Closing after {MAX_FIX_ATTEMPTS} repair attempts left review findings unresolved "
+        f"at head `{c.head}`. The branch is retained; a fresh attempt can address the "
+        "remaining findings using the current review rubric.",
+    )
+
+
+FIX_CAP_COMMENT = (
+    "Closing automatically: review has asked for changes again after {rounds} fix rounds, with no "
+    "approval in between, so the fleet is retiring this PR to keep things moving. The branch is kept, "
+    "so nothing is lost. It is completely fine to open a fresh PR with a different approach. Add the "
+    "`keep` label if you would rather it stay open; the fleet then leaves it unfixed."
+)
+
+
+def _close_capped_pr(w, sv, c, *, explicit=False) -> int | None:
+    """At the fix-round cap: close a PR the fleet maintains, and only stop fixing anyone else's.
+
+    Maintained PRs are the account's own and adopted Forgejo authors' (owns_pr). Any other PR the fleet
+    fixes, such as a contributor's, stays open; this host just stops offering it fix rounds."""
+    p = next((p for p in sv.open_prs if p.number == c.pr), None)
+    if not p or not owns_pr(sv, p) or p.automatic_bump or c.foreign_repair_base:
+        log(f"  fix #{c.pr}: {MAX_FIX_ROUNDS_WITHOUT_APPROVAL} fix rounds without an approval; no more fix rounds")
+        return None
+    rc = _close_owned_pr(
+        w,
+        sv,
+        c,
+        explicit=explicit,
+        detail=f"closing owned PR after {MAX_FIX_ROUNDS_WITHOUT_APPROVAL} fix rounds without an approval",
+        comment=FIX_CAP_COMMENT.format(rounds=MAX_FIX_ROUNDS_WITHOUT_APPROVAL),
+    )
+    if rc == 0:
+        peer_claims.clear_fixed_heads(_claim_scope(w), c.pr)  # a reopened PR starts a fresh count
+    else:
+        log(
+            f"  fix #{c.pr}: {MAX_FIX_ROUNDS_WITHOUT_APPROVAL} fix rounds without an approval; not closed, no more fix rounds"
+        )
+    return rc
+
+
+REVIEW_CAP_COMMENT = (
+    "Closing automatically: the fleet's review of this PR has failed {errors} times without completing "
+    "a review, so the fleet is retiring this PR to keep things moving. The branch is kept, so nothing is "
+    "lost. It is completely fine to open a fresh PR. Add the `keep` label if you would rather it stay open."
+)
+REVIEW_CAP_CLOSE_RETRY_S = 6 * 60 * 60
+
+
+def _close_review_capped_pr(w, sv, c, *, explicit=False) -> int | None:
+    """At the review-error cap: close an owned PR, with no model call.
+
+    The survey offers only the fleet's own PRs this way; anyone else's at the cap just get no more
+    review rounds from this host. A close that is declined (a `keep` label, a moved head, a peer's
+    claim) is not retried for REVIEW_CAP_CLOSE_RETRY_S, so a kept PR costs one live read per window."""
+    w.counters.write(review_cap_close_key(c.pr), int(time.time() + REVIEW_CAP_CLOSE_RETRY_S))
+    comment = REVIEW_CAP_COMMENT.format(errors=MAX_REVIEW_ERRORS)
+    retained = read_review_failure(w.cfg.state, c.pr) or recover_review_failures(
+        w.cfg.state, w.cfg.logdir, worker=w.cfg.wid, pr=c.pr, head=c.head
+    )
+    if diagnostic := public_review_failure(retained):
+        comment += f"\n\nLatest review failures on this host:\n\n{diagnostic}"
+    rc = _close_owned_pr(
+        w,
+        sv,
+        c,
+        explicit=explicit,
+        stage="review",
+        detail=f"closing owned PR after {MAX_REVIEW_ERRORS} review errors",
+        comment=comment,
+    )
+    if rc != 0:
+        log(f"  review #{c.pr}: {MAX_REVIEW_ERRORS} review errors; not closed, no more review rounds")
+    return rc
+
+
+def _review_cap_still_holds(w, c) -> bool:
+    """Whether `c.head` still has no completed review, read fresh, and this host's errors are still capped.
+
+    A peer may have reviewed the head since the survey; an unreadable review state is not evidence
+    that nobody has, so it declines too."""
+    if w.counters.read(f"review-err-{c.pr}") < MAX_REVIEW_ERRORS:
+        return False
+    meta = w.rs.gh_meta(c.pr, force=True)
+    if getattr(meta, "provenance", "") in {"deferred", "stale", "fetch_failed"}:
+        log(f"  review #{c.pr}: review state unreadable; not closing at the review-error cap this round")
+        return False
+    if w.rs.ledger_clean_head(c.pr) == c.head:
+        log(f"  review #{c.pr}: reviewed at {c.head[:12]} since the survey; not closing")
+        return False
+    return True
+
+
+def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix") -> int | None:
+    """Close an owned PR still blocked at `c.head` with `comment`, after fresh checks; no model call.
+
+    A fix-stage close first re-confirms the live review still asks for a fix; a review-stage close
+    (the review-error cap) has no verdict to re-confirm, only the live PR's state and labels."""
     from .github_transport import read_context
 
     p = next((p for p in sv.open_prs if p.number == c.pr), None)
-    if (
-        not p
-        or not owns_pr(sv, p)
-        or p.automatic_bump
-        or c.foreign_repair_base
-        or w.counters.read(f"fix-{c.pr}-{c.head[:12]}") < MAX_FIX_ATTEMPTS
-    ):
+    if not p or not owns_pr(sv, p) or p.automatic_bump or c.foreign_repair_base:
         return None
     if not w.claims.begin_branch_work(c.pr, c.head, p.head_ref, p.head_owner, p.head_repo):
         return None
     try:
         with read_context(fresh=True, direct=True):
-            if not _still_actionable("fix", w, sv, replace(c, partial_history=False)):
+            if stage == "fix" and not _still_actionable(
+                "fix", w, sv, replace(c, partial_history=False), explicit=explicit
+            ):
+                return None
+            if stage == "review" and not _review_cap_still_holds(w, c):
                 return None
             live = w.gh.pr_view(c.pr, ["state", "headRefOid", "author", "labels", "isDraft"])
             if (
@@ -2221,6 +2833,7 @@ def _close_spent_pr(w, sv, c) -> int | None:
                 or live.get("state") != "OPEN"
                 or live.get("headRefOid") != c.head
                 or live.get("isDraft") is not False
+                or _selected_pr_matches(stage, c, live, explicit=explicit) is not True
                 or not owns_author(sv, live.get("author"))
                 or {str(label.get("name", "")).lower() for label in live.get("labels", [])}
                 & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
@@ -2228,29 +2841,18 @@ def _close_spent_pr(w, sv, c) -> int | None:
                 return None
             from .activity import select
 
-            select("fix")
-            report_runtime(
-                "running", phase="fix", target=f"PR #{c.pr}", detail="closing owned PR after spent repair attempts"
-            )
-            gh_run(
-                [
-                    "gh",
-                    "pr",
-                    "close",
-                    str(c.pr),
-                    "--repo",
-                    TAUCETI,
-                    "--comment",
-                    f"Closing after {MAX_FIX_ATTEMPTS} repair attempts left review findings unresolved "
-                    f"at head `{c.head}`. The branch is retained; a fresh attempt can address the "
-                    "remaining findings using the current review rubric.",
-                ]
-            )
+            select(stage)
+            report_runtime("running", phase=stage, target=f"PR #{c.pr}", detail=detail)
+            # The selected source's own repository: gh_run routes a Forgejo source's name to its forge.
+            repo = getattr(w.gh, "repo", "") or TAUCETI
+            gh_run(["gh", "pr", "close", str(c.pr), "--repo", repo, "--comment", comment])
             after = w.gh.pr_view(c.pr, ["state"])
             if not after or after.get("state") not in {"CLOSED", "MERGED"}:
-                raise NoProgress(f"fix #{c.pr}: automatic closure not confirmed; retrying without another model call")
+                raise NoProgress(
+                    f"{stage} #{c.pr}: automatic closure not confirmed; retrying without another model call"
+                )
         w.rs.bust(c.pr)
-        log(f"fix #{c.pr}: confirmed closure after spent repair attempts")
+        log(f"{stage} #{c.pr}: confirmed closure ({detail})")
         return 0
     finally:
         w.claims.stop_heartbeat()
@@ -2988,11 +3590,125 @@ def random_roadmap_area(w, *, focus=None, fallback=True) -> str | None:
     return random.choice(areas) if areas else "any"
 
 
+MAX_TARGET_TRIES = 8  # per round; each one is a search and a push to the claim repository
+
+
+class _SharedGitHubReads:
+    """A GitHub client's target-list reads from inside a Forgejo round, whose `gh` on PATH is the
+    source-bound wrapper."""
+
+    def __init__(self, gh):
+        self.gh = gh
+
+    def open_prs(self):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.open_prs()
+
+    def merged_prs(self, search, *, limit):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.merged_prs(search, limit=limit)
+
+    def target_queue_landed(self, number, branch):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.target_queue_landed(number, branch)
+
+
+def _target_reads(source):
+    from .worker_sources import current
+
+    native = getattr(source, "direct_source", False)
+    return source if native or current() is None else _SharedGitHubReads(source)
+
+
+def _pull_link(source, number: int | None) -> str | None:
+    if number is None:
+        return None
+    return source.repository.pull_url(number) if getattr(source, "direct_source", False) else f"#{number}"
+
+
+def _landed_link(item, source) -> str | None:
+    return _pull_link(source, landed_pr(item, source))
+
+
+def _open_link(item, source) -> str | None:
+    return _pull_link(source, open_pr(item, source))
+
+
+def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tuple[Targets, TargetItem]:
+    """Choose and claim this round's item of the operator's target list (docs/target-lists.md).
+    Returns the list under its live statuses and the item; NoProgress when there is none to take.
+    `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates)."""
+    from .config import SourceUnavailable
+
+    listed = load_targets(path)
+    claims = getattr(w, "claims", None)
+    seen = (w.gh, *getattr(w, "target_sources", ()))
+    sources = [_target_reads(source) for source in seen]
+    if all(getattr(source, "direct_source", False) for source in seen) and github_history_enabled():
+        sources.append(GitHubMarkerReads())
+    try:
+        live = live_targets(listed, sources[0], sources[1:])
+        # A multi-source round's inventory also names the other forge's open pull requests.
+        live = overlay_live(live, inventory_keys(getattr(w, "cross_source_targets", None) or ()), set())
+        offered = candidates(live, only, skip, within)
+        for item in offered[:MAX_TARGET_TRIES]:
+            name = f"{item.area}/{item.slug}"
+            merged = next((link for source in sources if (link := _landed_link(item, source)) is not None), None)
+            if merged is not None:
+                log(f"target {name} landed in {merged}; mark it `[x]` in {path.name} — trying the next")
+                continue
+            opened = next((link for source in sources if (link := _open_link(item, source)) is not None), None)
+            if opened is not None:
+                log(f"target {name} is open in {opened} — trying the next")
+                continue
+            rc = claims.begin_target_work(item.area, item.slug) if claims is not None else 2
+            if rc == 1:
+                log(f"target {name} is claimed by another worker — trying the next")
+                continue
+            if rc != 0:
+                log(
+                    f"claim acquire author/{name} errored (rc={rc}) against {claims_repo()} — proceeding "
+                    f"unclaimed. If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your "
+                    f"whole fleet can push to> to pick the namespace yourself."
+                )
+            log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
+            return live, item
+    except (GitHubError, SourceUnavailable) as e:
+        raise NoProgress(f"roadmap: cannot read pull requests for the target list ({e})") from None
+    raise NoProgress(
+        f"roadmap: none of the {min(len(offered), MAX_TARGET_TRIES)} eligible target(s) of {path.name} tried this "
+        f"round can be taken ({len(offered)} eligible; each is claimed by another worker or has landed)"
+    )
+
+
 def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_VERIFY_POLICY"] = "ordinary"
     only = c.reason or "any"
     skip = roadmap_skip()
-    if only == "auto":  # no area pinned: pick a fresh random area this round (per-round, in-child)
+    assignment = ""
+    targets_path = roadmap_targets()
+    # An umbrella round (docs/umbrellas.md) brings the member it drew as `c.reason`; a target list
+    # chooses among the umbrella's areas instead. Either way the area is then treated as pinned.
+    umbrella = getattr(sv, "umbrella", None)
+    if targets_path is not None:
+        # An umbrella's list items count only in members that are roadmap areas now; the others wait.
+        within = None
+        if umbrella is not None:
+            within = umbrella.current or frozenset(m.area for m in umbrella_members_now(w, umbrella))
+        live, item = assign_target(w, targets_path, only, skip, within)
+        only = item.area
+        assignment = render_assignment(live, item)
+        os.environ["TAUCETI_TARGET_MARKER"] = "\n".join(target_markers(item))
+        report_runtime(target=f"new PR (target: {only}/{item.slug})", roadmap_target=f"{only}/{item.slug}")
+    elif umbrella is not None:
+        only = umbrella.area or random_umbrella_area(w, umbrella)
+    elif only == "auto":  # no area pinned: pick a fresh random area this round (per-round, in-child)
         only = random_roadmap_area(w, focus=[])
         log(f"→ ROADMAP area: {only} (auto-picked, skipping {len(skip)})")
     elif only not in ("any", "") and only in skip:  # --roadmap-only wins over an overlapping skip
@@ -3071,6 +3787,7 @@ other contributors' claims, or the hard rules of the repo.
 {guidance}
 
 """
+    umbrella_text = umbrella_prompt(umbrella, only, assigned=targets_path is not None)
     if bubble:
         mounts = [f"{refs / 'roadmap'}:/opt/roadmap:ro", f"{refs / 'review'}:/opt/review:ro"]
         if bundle is not None:
@@ -3099,6 +3816,8 @@ other contributors' claims, or the hard rules of the repo.
                 ),
                 SOURCE_GUIDANCE=source_guidance,
                 EXTRA_ROADMAP_PROMPT=extra_guidance,
+                UMBRELLA=umbrella_text,
+                TARGET_LIST=assignment,
                 LOCAL_VERIFICATION=local_verification("ordinary", bubble),
                 QUALITY_SCOPE=quality_scope(),
                 BIN=wrapper_bin(bubble=True),
@@ -3122,8 +3841,39 @@ other contributors' claims, or the hard rules of the repo.
         RUBRICS=(str(bundle) if bundle is not None else f"{refs / 'review' / 'rubrics'} (read every .md file in it)"),
         SOURCE_GUIDANCE=source_guidance,
         EXTRA_ROADMAP_PROMPT=extra_guidance,
+        UMBRELLA=umbrella_text,
+        TARGET_LIST=assignment,
         LOCAL_VERIFICATION=local_verification("ordinary", bubble),
         QUALITY_SCOPE=quality_scope(),
         BIN=wrapper_bin(),
     )
-    return run_agent_host(w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg)
+    from .activity import current_round_id
+
+    # Scope git-safe-push's publication records to this round so its pushes can be labelled.
+    push_scope = current_round_id() or os.urandom(16).hex()
+    try:
+        claim_env = {}
+        # List assignments already hold a host-side claim; native agents use their source
+        # claim wrapper, whose GitHub namespace must be resolved outside native activation.
+        from .worker_sources import current
+
+        if targets_path is None and current() is None:
+            try:
+                namespace = claims_repo()
+            except (Die, GitHubError, ForgeError, NoProgress, OSError) as error:
+                # This fork is already needed for publication. A failed optional namespace
+                # lookup must not prevent authoring, and canonical is never the fallback.
+                log(f"roadmap: claim namespace lookup failed ({type(error).__name__}); using the authoring fork")
+                namespace = fork
+            claim_env["CLAIM_REPO"] = namespace
+        with environment(TAUCETI_PUSH_SCOPE=push_scope, **claim_env):
+            return run_agent_host(
+                w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
+            )
+    finally:
+        from .self_tested_label import scoped_publications
+
+        if (w.cfg.checkout / ".git").exists() and (published := scoped_publications(w.cfg.checkout, push_scope)):
+            if c.progress is None:
+                c.progress = {}
+            c.progress.update(published_branches=published, published_owner=fork_owner)

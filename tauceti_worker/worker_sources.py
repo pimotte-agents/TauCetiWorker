@@ -41,9 +41,50 @@ def repository_url(name=TAUCETI):
     ).url
 
 
+def canonical_mathematics_source():
+    """The enrolled TauCeti content repositories, with native identity checked too."""
+    source = current()
+    if source is None:
+        return repository_url().lower() == "https://github.com/taucetiproject/tauceti"
+    return (
+        source.repository.key == "forgejo:https://git.taucetiproject.org/taucetiproject/tauceti"
+        and source.identity.native_id == 1
+    )
+
+
+def activity_repository():
+    """The activity report's key for the selected TauCeti repository; Forgejo keys name their forge."""
+    source = current()
+    return source.repository.key if source else TAUCETI
+
+
 def pull_url(number):
     source = current()
     return (source.repository if source else RepositoryRef(GITHUB, TAUCETI)).pull_url(number)
+
+
+def resolve_selection(github, forgejo, new_pr_forge=None):
+    """Validate the source switches shared by direct and managed workers."""
+    if not github and not forgejo:
+        raise Die("enable at least one source with --github or --forgejo")
+    requested = "both" if github and forgejo else "github" if github else "forgejo"
+    destination = new_pr_forge or "github"
+    if destination not in ("github", "forgejo"):
+        raise Die("new PR forge must be github or forgejo")
+    if requested != "both" and destination != requested and new_pr_forge is not None:
+        raise Die("the new PR forge must be among the selected forges")
+    return requested, destination
+
+
+def resolve_preference(requested, prefer_forge=None):
+    """Validate a forge preference: which selected forge a both-forge worker offers first."""
+    if prefer_forge is None:
+        return None
+    if prefer_forge not in ("github", "forgejo"):
+        raise Die("preferred forge must be github or forgejo")
+    if requested not in ("both", prefer_forge):
+        raise Die("the preferred forge must be among the selected forges")
+    return prefer_forge
 
 
 def configure(args):
@@ -61,14 +102,7 @@ def configure(args):
         # project configuration must never turn an ordinary worker into a trial.
         github = True if github is None else github
         forgejo = False if forgejo is None else forgejo
-    if not github and not forgejo:
-        raise Die("enable at least one source with --github or --forgejo")
-    requested = "both" if github and forgejo else "github" if github else "forgejo"
-    destination = getattr(args, "new_pr_forge", None) or "github"
-    if destination not in ("github", "forgejo"):
-        raise Die("new PR forge must be github or forgejo")
-    if requested != "both" and destination != requested and getattr(args, "new_pr_forge", None) is not None:
-        raise Die("the new PR forge must be among the selected forges")
+    requested, destination = resolve_selection(github, forgejo, getattr(args, "new_pr_forge", None))
     if (getattr(args, "pr", None) or os.environ.get("TAUCETI_PR", "").strip()) and requested == "both":
         raise Die("numeric --pr targets need one source: use --no-github --forgejo or --no-forgejo")
     if (
@@ -78,8 +112,23 @@ def configure(args):
         == "https://git.taucetiproject.org"
     ):
         os.environ["TAUCETI_FORGEJO_TOKEN_FILE"] = str(Path.home() / ".config/tauceti-forgejo/worker-token")
+    from .source_identity import adopted_author_ids
+
+    try:
+        adopted_author_ids()
+    except ValueError as error:
+        raise Die(str(error)) from None
+    preference = resolve_preference(requested, getattr(args, "prefer_forge", None))
     os.environ["TAUCETI_WORKER_FORGES"] = requested
     os.environ["TAUCETI_NEW_PR_FORGE"] = destination
+    if preference is None:
+        os.environ.pop("TAUCETI_PREFER_FORGE", None)
+    else:
+        os.environ["TAUCETI_PREFER_FORGE"] = preference
+    if getattr(args, "review_first", False):
+        os.environ["TAUCETI_REVIEW_FIRST"] = "1"
+    else:
+        os.environ.pop("TAUCETI_REVIEW_FIRST", None)
 
 
 def selection_arguments():
@@ -92,6 +141,10 @@ def selection_arguments():
     destination = os.environ.get("TAUCETI_NEW_PR_FORGE", "github")
     if selected == "both" or selected == destination:
         arguments += ["--new-pr-forge", destination]
+    if preference := os.environ.get("TAUCETI_PREFER_FORGE"):
+        arguments += ["--prefer-forge", preference]
+    if os.environ.get("TAUCETI_REVIEW_FIRST") == "1":
+        arguments += ["--review-first"]
     return arguments
 
 
@@ -121,10 +174,10 @@ def native_source(cfg):
         path = str(cfg.home / ".config/tauceti-forgejo/worker-token")
     if path is None:
         raise Die("set TAUCETI_FORGEJO_TOKEN_FILE to a private Forgejo credential file")
-    from tauceti_queue.control_policy_file import read_control_policy
+    from tauceti_tools.git_credentials import read_private_token
 
     try:
-        token = read_control_policy(Path(path)).decode("ascii").strip()
+        token = read_private_token(Path(path))
     except FileNotFoundError:
         token = None
         path = None
@@ -133,14 +186,18 @@ def native_source(cfg):
     from .paths import ensure_ssl_cert_file
 
     ensure_ssl_cert_file()
-    return ForgejoWorkerSource(
+    source = ForgejoWorkerSource(
         RepositoryIdentity(repository, int(raw_id)),
         Forgejo(repository.forge, token=token),
         token_file=Path(path) if path else None,
     )
+    source.shared_inventory = True
+    return source
 
 
 def source_config(cfg, source):
+    from .review_state import shared_index_root
+
     suffix = hashlib.sha256(
         json.dumps({"repository": source.repository.key, "id": source.identity.native_id}, sort_keys=True).encode()
     ).hexdigest()[:24]
@@ -152,6 +209,7 @@ def source_config(cfg, source):
         store_dir=cfg.store_dir / "sources" / suffix,
         sbcache=state / "cache/scoreboard",
         logdir=cfg.logdir / "sources" / suffix,
+        review_index=shared_index_root(),
     )
 
 

@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from .config import Config, Die, legacy_project, log, worker_state_root
-from .paths import HERE, canonical_candidate, legacy_data_root, self_env
+from .paths import DATA_PARTS, HERE, canonical_candidate, legacy_data_root, self_env
 from .runtime_status import atomic_json, read_json
 
 LIFETIME = 3 * 86400
@@ -170,14 +170,21 @@ def mount_points():
         return None
 
 
-def _remove(path, root, report, *, dry=False, check_users=True, opened=None, mounts=...):
-    """Rename first: a crash leaves an explicitly owned, resumable deletion."""
+def _remove(path, root, report, *, dry=False, check_users=True, opened=None, mounts=..., walkers=True):
+    """Rename first: a crash leaves an explicitly owned, resumable deletion.
+
+    ``walkers=False`` (checkout preparation only): read-only directory descriptors, as a
+    filesystem-wide search holds them, do not protect the tree (``live_use.live_users``)."""
     if not safe(path, root) or not path.exists():
         return
     from .live_use import live_users
 
     info = path.stat()
-    in_use = ((info.st_dev, info.st_ino) in opened) if opened is not None else check_users and live_users(path)
+    in_use = (
+        ((info.st_dev, info.st_ino) in opened)
+        if opened is not None
+        else check_users and live_users(path, walkers=walkers)
+    )
     if mounts is ...:
         mounts = mount_points()
     target = canonical_candidate(path)
@@ -313,6 +320,15 @@ def _evict_tree(cfg, tree, anchor, report, *, dry=False, discard=False):
         dirs[:] = [name for name in dirs if name not in caches]
 
 
+def source_checkouts(cfg):
+    """A worker's per-source checkouts (`state/sources/<id>/checkout`), which also outlive rounds."""
+    root = cfg.state / "sources"
+    try:
+        return sorted(p for p in root.glob("*/checkout") if not p.is_symlink() and not p.parent.is_symlink())
+    except OSError:
+        return []
+
+
 def evict_workspace(cfg, report, *, dry=False):
     """Only the active generation; unrelated retained history never enters a round-start walk."""
     from .round_worktrees import parked_lake
@@ -321,6 +337,9 @@ def evict_workspace(cfg, report, *, dry=False):
     evict_tree(cfg, cfg.checkout, anchor, report, dry=dry)
     # Between rounds a worktree host keeps the worker's `.lake` beside its (removed) worktree.
     evict_tree(cfg, parked_lake(cfg), anchor, report, dry=dry)
+    for checkout in source_checkouts(cfg):
+        evict_tree(cfg, checkout, cfg.state, report, dry=dry)
+        evict_tree(cfg, checkout.with_name(checkout.name + ".lake-between-rounds"), cfg.state, report, dry=dry)
     for path, root in cache_roots(cfg):
         remove(path.with_name(path.name + ".retention-deleting"), root, report, dry=dry)
         remove(path, root, report, dry=dry)
@@ -333,6 +352,10 @@ def collect_retired(cfg, report, *, now, dry=False, discard_checkout=False):
 
         evict_tree(cfg, cfg.checkout, anchor, report, dry=dry, discard=True)
         remove(parked_lake(cfg), anchor, report, dry=dry)
+        # Workers keep a worktree per source too; Git's record of each is pruned by the next round.
+        for checkout in source_checkouts(cfg):
+            evict_tree(cfg, checkout, cfg.state, report, dry=dry, discard=True)
+            remove(checkout.with_name(checkout.name + ".lake-between-rounds"), cfg.state, report, dry=dry)
 
 
 def collect_review_scratch(cfg, report, *, dry=False):
@@ -441,42 +464,49 @@ def recycle(cfg, *, now=None, dry=False):
     )
     if valid and not forced and now - born < LIFETIME and not pending:
         return report
-    # These paths were renamed only after being eligible for disposal. Retry them without
-    # removing younger replacement workspaces.
-    for path, root in pending:
-        remove(path, root, report, dry=dry)
-    if not valid and not forced:
+    # Deleting this worker's caches: a between-rounds relink must not be walking them.
+    from .background_relink import paused
+
+    with contextlib.nullcontext(True) if dry else paused(cfg.state) as idle:
+        if not idle:
+            note(report, "protected", f"{cfg.state}: a between-rounds relink holds the build tree")
+            return report
+        # These paths were renamed only after being eligible for disposal. Retry them without
+        # removing younger replacement workspaces.
+        for path, root in pending:
+            remove(path, root, report, dry=dry)
+        if not valid and not forced:
+            if not dry:
+                try:
+                    atomic_json(marker, dict(started_at=now))
+                except OSError as error:
+                    note(report, "errors", str(error))
+            return report
+        if not forced and now - born < LIFETIME:
+            return report
+        cache_result = fresh_report(now)
+        private_only = forced and not critical and (not valid or now - born < LIFETIME)
+        if private_only:
+            # Drop old private artifact-store references, retaining the warm build tree.
+            for path, anchor in cache_roots(cfg):
+                remove(path, anchor, cache_result, dry=dry)
+        else:
+            evict_workspace(cfg, cache_result, dry=dry)
+        merge_report(report, cache_result)
+        # A blocked candidate must not keep every other cache in an expired generation. Renamed
+        # deletions retry independently; paths still in use can wait for the next generation boundary.
         if not dry:
             try:
-                atomic_json(marker, dict(started_at=now))
+                atomic_json(
+                    marker,
+                    dict(
+                        started_at=born if valid and private_only else now,
+                        last_pressure_at=now if forced else row.get("last_pressure_at", 0),
+                    ),
+                )
             except OSError as error:
                 note(report, "errors", str(error))
         return report
-    if not forced and now - born < LIFETIME:
-        return report
-    cache_result = fresh_report(now)
-    private_only = forced and not critical and (not valid or now - born < LIFETIME)
-    if private_only:
-        # Drop old private artifact-store references, retaining the warm build tree.
-        for path, anchor in cache_roots(cfg):
-            remove(path, anchor, cache_result, dry=dry)
-    else:
-        evict_workspace(cfg, cache_result, dry=dry)
-    merge_report(report, cache_result)
-    # A blocked candidate must not keep every other cache in an expired generation. Renamed
-    # deletions retry independently; paths still in use can wait for the next generation boundary.
-    if not dry:
-        try:
-            atomic_json(
-                marker,
-                dict(
-                    started_at=born if valid and private_only else now,
-                    last_pressure_at=now if forced else row.get("last_pressure_at", 0),
-                ),
-            )
-        except OSError as error:
-            note(report, "errors", str(error))
-    return report
 
 
 def worker_configs():
@@ -642,9 +672,16 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
         if shared and not defer("shared-caches"):
             from .cache_storage import collect
 
+            # The shared caches get half of the remaining time, so the per-worker phases below
+            # (recycling, retired checkouts, logs, transcripts) always run too.
+            shared_deadline = None if deadline is None else time.monotonic() + remaining(deadline, math.inf) / 2
             try:
                 storage = collect(
-                    configs if shared_configs is None else shared_configs, dry=dry, now=now, opened=opened
+                    configs if shared_configs is None else shared_configs,
+                    dry=dry,
+                    now=now,
+                    opened=opened,
+                    deadline=shared_deadline,
                 )
                 merge_report(report, storage)
                 report.update(
@@ -660,9 +697,11 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
                             "removed_count",
                             "protected_count",
                             "errors_count",
+                            "deferred",
                         )
                     }
                 )
+                report.setdefault("deferred", []).extend(storage.get("deferred", []))
             except (OSError, ValueError) as error:
                 note(report, "errors", f"shared cache cleanup: {error}")
 
@@ -1037,7 +1076,27 @@ def data_roots():
             and any((path / name).is_dir() for name in ("state", "checkouts"))
         ):
             roots.add(path)
-    return [selected, *sorted(roots - {selected})]
+    # A root whose parts are symbolic links into another is an alias, not a second root: collecting
+    # both would take the same state lock twice and sweep the same data twice. Real data first.
+    # Roots that merely share a part (say host-repositories) are still collected separately.
+    kept, seen, states = [selected], _data_parts(selected), {os.path.realpath(selected / "state")}
+    for path in sorted(roots - {selected}, key=lambda root: (_links_parts(root), root)):
+        parts, state = _data_parts(path), os.path.realpath(path / "state")
+        if parts <= seen or state in states:
+            continue
+        kept.append(path)
+        seen |= parts
+        states.add(state)
+    return [selected, *sorted(kept[1:])]
+
+
+def _data_parts(root):
+    """Where the existing data parts of ``root`` really are, symbolic links followed."""
+    return {os.path.realpath(root / part) for part in DATA_PARTS if (root / part).exists()}
+
+
+def _links_parts(root):
+    return any((root / part).is_symlink() for part in DATA_PARTS)
 
 
 RETIRED_PARTS = ("state", "checkouts", "logs")
@@ -1097,12 +1156,14 @@ def retired_roots():
     candidates = set(data_roots()[1:]) if legacy_project() else set()
     if INSTALLED:
         candidates.add(HERE.resolve())
+    shared = _data_parts(selected)
     return sorted(
         root
         for root in candidates
         if not _same_file(root, selected)
         and not selected.is_relative_to(root)
         and not root.is_relative_to(selected)
+        and not _data_parts(root) & shared
         and (
             any((root / part).is_dir() and not (root / part).is_symlink() for part in RETIRED_PARTS)
             or any(root.glob(RETIRED_TRASH + "*"))
@@ -1476,20 +1537,21 @@ def retire_roots(report, *, dry=False, deadline=None):
     processes, mounts, configured = _processes(), mount_points(), _configured_texts()
     for root in roots:
         try:
-            if any((root / part).is_dir() for part in RETIRED_PARTS):
+            # A part that is a symbolic link belongs to the root it points into: never staged.
+            owned = [part for part in RETIRED_PARTS if (root / part).is_dir() and not (root / part).is_symlink()]
+            if owned:
                 if reason := _retirement_blocker(root, processes, mounts, configured):
                     note(report, "protected", f"{root}: {reason}")
                     continue
                 if dry:
-                    for part in RETIRED_PARTS:
-                        if (root / part).is_dir():
-                            note(report, "removed", str(root / part))
+                    for part in owned:
+                        note(report, "removed", str(root / part))
                     continue
                 with _idle_root(root) as idle:
                     if not idle:
                         note(report, "protected", f"{root}: a worker or round holds its lock")
                         continue
-                    for part in RETIRED_PARTS:
+                    for part in owned:
                         path = root / part
                         if path.is_dir() and not path.is_symlink():
                             path.rename(root / f"{RETIRED_TRASH}{part}-{os.getpid()}-{time.time_ns()}")

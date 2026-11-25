@@ -32,7 +32,6 @@ from .constants import (
     OPEN_PR_PAGE,
     TAUCETI,
 )
-from .review_diagnostics import public_diagnostic_quality
 
 
 def validate_github_account(value: str) -> str:
@@ -687,6 +686,9 @@ _OPEN_PRS_QUERY = """query($owner:String!,$repo:String!,$n:Int!,$cursor:String){
 }"""
 
 
+BORS_MERGED_PREFIX = "[Merged by Bors] - "
+
+
 def _pr_json_from_graphql(node: dict) -> dict:
     """One GraphQL PR node in `gh pr list --json` shape, so PRInfo.from_json stays the single place
     that decides what a PR's fields MEAN.
@@ -858,6 +860,84 @@ class GitHub:
             raise GitHubError(f"gh pr list failed: {p.stderr.strip()}")
         return json.loads(p.stdout or "[]")
 
+    def merged_prs(self, search: str, *, limit: int = 200) -> list[dict]:
+        """Native merges and unverified queue-closure candidates among `limit` closed matches.
+
+        CLOSED candidates retain that state; targets verifies landing evidence lazily only for
+        relevant items before counting them as complete. Coverage precedes state filtering.
+        """
+        args = ["pr", "list", "--repo", self.repo, "--state", "closed", "--search", search, "--limit", str(limit)]
+
+        def fetch():
+            p = self._gh([*args, "--json", "number,title,body,state,baseRefName"])
+            if p.returncode != 0:
+                raise GitHubError(f"gh pr list failed: {p.stderr.strip()}")
+            rows = json.loads(p.stdout or "[]")
+            return {
+                "rows": [
+                    d
+                    for d in rows
+                    if d.get("state") == "MERGED"
+                    or (d.get("state") == "CLOSED" and str(d.get("title") or "").startswith(BORS_MERGED_PREFIX))
+                ],
+                "complete": len(rows) < limit,
+            }
+
+        from .targets import MergedPRs
+
+        result = transport.shared_read(["merged_prs", "candidates-v3", self.repo, search, limit], fetch, ttl=120)
+        return MergedPRs(result["rows"], complete=result["complete"])
+
+    def target_marker_prs(self, *, limit: int = 200, search: str = "") -> list[dict]:
+        """Number, title, body, head (`headRefOid`), base branch (`baseRefName`) and state (OPEN, CLOSED or
+        MERGED, Bors landings included) of the
+        `limit` most recently updated pull requests in any state whose body carries a target
+        marker and matches the extra `search` terms: one search request, shared for two minutes."""
+        query = f'{search} "tauceti-target:v1" in:body sort:updated-desc'.strip()
+        args = ["pr", "list", "--repo", self.repo, "--state", "all", "--search", query, "--limit", str(limit)]
+
+        def fetch():
+            p = self._gh([*args, "--json", "number,title,body,state,headRefOid,baseRefName"])
+            if p.returncode != 0:
+                raise GitHubError(f"gh pr list failed: {p.stderr.strip()}")
+            return json.loads(p.stdout or "[]")
+
+        return transport.shared_read(["target_marker_prs", "candidates-v3", self.repo, limit, search], fetch, ttl=120)
+
+    def target_queue_landed(self, number: int, branch: str) -> bool:
+        from .target_landings import queue_landed
+
+        def fetch():
+            failures = []
+
+            def read_json(path):
+                result = self._gh(["api", path])
+                if result.returncode:
+                    error = GitHubError("target landing evidence is unavailable")
+                    failures.append(error)
+                    raise error
+                try:
+                    return json.loads(result.stdout)
+                except (ValueError, TypeError):
+                    error = GitHubError("target landing evidence is malformed")
+                    failures.append(error)
+                    raise error from None
+
+            def comments():
+                rows = self.issue_comments(number)
+                if rows is None:
+                    error = GitHubError("target landing comments are unavailable")
+                    failures.append(error)
+                    raise error
+                return rows
+
+            verified = queue_landed(self.repo, number, branch, read_json=read_json, read_comments=comments)
+            if failures:
+                raise failures[0]
+            return verified
+
+        return transport.shared_read(["target_queue_landed", self.repo, number, branch], fetch, ttl=120)
+
     def issue_list(
         self, repo: str, *, labels: list[str] | None = None, fields: list[str], state: str = "open", limit: int = 200
     ) -> list[dict]:
@@ -926,6 +1006,20 @@ class GitHub:
         result = self._gh(["api", "-X", "POST", f"repos/{self.repo}/issues/{int(pr)}/labels", "-f", f"labels[]={name}"])
         return result.returncode == 0
 
+    def pull_for_head(self, owner: str, branch: str) -> int | None:
+        """The number of the one open PR whose head is `owner:branch`, fresh; None when absent or unreadable."""
+        if not re.fullmatch(r"[A-Za-z0-9-]+", owner) or not branch or any(ch in branch for ch in "&?# "):
+            return None
+        with transport.read_context(fresh=True):
+            result = self._gh(["api", f"repos/{self.repo}/pulls?state=open&head={owner}:{branch}"])
+        if result.returncode:
+            return None
+        try:
+            rows = json.loads(result.stdout)
+        except ValueError:
+            return None
+        return int(rows[0]["number"]) if isinstance(rows, list) and len(rows) == 1 else None
+
     def bump_repair_requested(self, pr: int, head: str) -> int | None:
         """Fresh proof of a stopped singleton, never a pending retry or speculative label."""
         if self.repo != TAUCETI or not re.fullmatch(r"[0-9a-f]{40}", head):
@@ -987,77 +1081,6 @@ class GitHub:
         ) as error:
             log(f"bump #{pr}: integration handoff unavailable; leaving it for a later round ({type(error).__name__})")
             return None
-
-    @staticmethod
-    def _stuck_issue_body(pr: int, reason: str, diagnostic: str = "") -> str:
-        detail = (
-            f"\n\nLatest allow-listed worker diagnostics:\n\n{diagnostic}"
-            if diagnostic
-            else "\n\nNo public worker diagnostic was retained."
-        )
-        return (
-            f"The autonomous worker cannot make progress on #{pr}: {reason}\n"
-            f"{detail}\n\n"
-            f"It can be neither merged (not all-green) nor auto-retired (its review rounds "
-            f"are not advancing). This issue calls for an infrastructure repair, not a one-off "
-            f"manual review. The worker re-checks each round and will close this issue's PR-side "
-            f"concern once #{pr} merges or is closed.\n\n"
-            f"<!--tauceti-review-stuck:{pr}-->"
-        )
-
-    def ensure_stuck_issue(self, pr: int, reason: str, diagnostic: str = "") -> None:
-        """Ensure a tracking issue exists for a PR the automation can't make progress on (a permanent
-        record so a human notices). An existing issue is updated when a later worker has a better
-        diagnostic. Deduped by an exact title: one open issue per stuck PR across the whole fleet.
-        Best-effort — a GitHub failure is non-fatal (the per-round warning still fires); never raises."""
-        title = f"Review stuck: PR #{pr}"
-        try:
-            p = self._gh(
-                [
-                    "issue",
-                    "list",
-                    "--repo",
-                    self.repo,
-                    "--state",
-                    "open",
-                    "--search",
-                    f'in:title "{title}"',
-                    "--json",
-                    "number,title,body",
-                ]
-            )
-            body = self._stuck_issue_body(pr, reason, diagnostic)
-            matches = []
-            if p.returncode == 0:
-                matches = [
-                    issue
-                    for issue in json.loads(p.stdout or "[]")
-                    if isinstance(issue, dict) and issue.get("title") == title
-                ]
-            if matches:
-                issue = matches[0]
-                existing_body = issue.get("body") if isinstance(issue.get("body"), str) else ""
-                # Keep equally useful peer reports stable, but let an actual diagnosis
-                # replace "review command failed". The comparison uses fixed public
-                # categories only; raw subprocess output never crosses this boundary.
-                has_public_diagnostic = "Latest allow-listed worker diagnostics:" in existing_body
-                better = public_diagnostic_quality(body) > public_diagnostic_quality(existing_body)
-                if existing_body != body and (not has_public_diagnostic or better):
-                    self._gh(
-                        [
-                            "issue",
-                            "edit",
-                            str(issue["number"]),
-                            "--repo",
-                            self.repo,
-                            "--body",
-                            body,
-                        ]
-                    )
-                return
-            self._gh(["issue", "create", "--repo", self.repo, "--title", title, "--body", body])
-        except Exception:
-            pass
 
     def rebase_requested(self, pr: int, head: str) -> bool:
         """A trusted sweep handoff for this exact head; stale requests spend no attempts."""

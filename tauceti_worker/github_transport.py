@@ -1,4 +1,4 @@
-"""Shared GitHub reads and allow-listed HTTP accounting, including gh subprocesses.
+"""Shared read caching and allow-listed GitHub HTTP accounting, including gh subprocesses.
 
 No tokens, query strings, request/response bodies or raw debug traces enter accounting.
 Cache entries are credential-scoped; fresh checks bypass them, and writes invalidate them.
@@ -23,9 +23,11 @@ from urllib.parse import urlsplit
 
 _fresh = contextvars.ContextVar("github_fresh", default=False)
 _direct = contextvars.ContextVar("github_direct", default=False)
+_advisory = contextvars.ContextVar("source_advisory", default=False)
 _retry_reads = contextvars.ContextVar("github_retry_reads", default=True)
 _revision = contextvars.ContextVar("github_revision", default="")
 _cache_hit = contextvars.ContextVar("github_cache_hit", default=False)
+_cache_only = contextvars.ContextVar("source_cache_only", default=False)
 _request_context = contextvars.ContextVar("github_request_context", default=None)
 
 
@@ -75,13 +77,27 @@ def register_principal(user_id: int, login: str, env=None):
             continue
 
 
+class CacheOnlyMiss(Exception):
+    """A cache-only read found no current observation; nothing was fetched."""
+
+
 @contextlib.contextmanager
-def read_context(*, fresh: bool = False, revision: str = "", direct: bool = False, retry: bool = True):
+def read_context(
+    *,
+    fresh: bool = False,
+    revision: str = "",
+    direct: bool = False,
+    retry: bool = True,
+    advisory: bool | None = None,
+    cache_only: bool = False,
+):
     a = _fresh.set(_fresh.get() or fresh)
     b = _revision.set(revision or _revision.get())
     c = _cache_hit.set(False)
     d = _direct.set(_direct.get() or direct)
     e = _retry_reads.set(_retry_reads.get() and retry)
+    f = _advisory.set(_advisory.get() if advisory is None else advisory)
+    g = _cache_only.set(_cache_only.get() or cache_only)
     try:
         yield
     finally:
@@ -90,6 +106,17 @@ def read_context(*, fresh: bool = False, revision: str = "", direct: bool = Fals
         _cache_hit.reset(c)
         _direct.reset(d)
         _retry_reads.reset(e)
+        _advisory.reset(f)
+        _cache_only.reset(g)
+
+
+def cache_only():
+    """Answer source reads only from current cached observations, raising CacheOnlyMiss otherwise."""
+    return _cache_only.get()
+
+
+def advisory_reads():
+    return _advisory.get()
 
 
 def direct_reads():
@@ -114,6 +141,10 @@ def note_cache_hit():
     _cache_hit.set(True)
 
 
+class LockWaitExpired(OSError):
+    """Another process held a shared lock for the whole wait."""
+
+
 @contextlib.contextmanager
 def locked(path: Path, *, timeout: float = 30):
     import fcntl
@@ -127,7 +158,7 @@ def locked(path: Path, *, timeout: float = 30):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise OSError("shared GitHub lock wait expired") from None
+                    raise LockWaitExpired("shared GitHub lock wait expired") from None
                 time.sleep(0.05)
         yield
 
@@ -181,6 +212,21 @@ def generation(key=None) -> str:
 def invalidate_permissions(repo, env=None):
     try:
         atomic(_generation_file(["permissions", scope(env), repo]), uuid.uuid4().hex)
+    except OSError:
+        pass
+
+
+def shared_generation(scope):
+    """An explicitly scoped cache generation, independent of unrelated writes."""
+    try:
+        return _generation_file(scope).read_text()
+    except OSError:
+        return ""
+
+
+def invalidate_shared(scope):
+    try:
+        atomic(_generation_file(scope), uuid.uuid4().hex)
     except OSError:
         pass
 
@@ -242,24 +288,139 @@ def event(value: dict):
         pass
 
 
-def shared_read(key, fetch, *, ttl: float = 30, identity=None, immutable: bool = False):
+def prune_shared_cache():
+    """Cap persisted read data, with one inexpensive cleanup per five minutes."""
+    from tauceti_worker.read_cache import prune_read_cache
+
+    cache = root() / "cache"
+    marker = cache / ".pruned.json"
+
+    def recent():
+        try:
+            return 0 <= time.time() - marker.stat().st_mtime < 300
+        except OSError:
+            return False
+
+    if recent():
+        return
+    try:
+        with locked(cache / ".prune.lock", timeout=0.05):
+            if recent():
+                return
+            # Above the live set: two review observations per open PR plus listings and other reads.
+            prune_read_cache(cache, max_files=8192, max_bytes=256 * 1024 * 1024)
+            atomic(marker, {"time": time.time()})
+    except OSError:
+        pass  # Cache cleanup never gates a source read.
+
+
+def _shared_path(key, identity):
+    digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+    return root() / "cache" / identity / (digest + ".json")
+
+
+def update_shared(key, mutate, *, identity, generation_scope, lock_timeout: float = 5) -> bool:
+    """Replace one current cached value in place, keeping its age and revision.
+
+    The lock excludes an in-flight leader, whose result could predate the correction. False means
+    nothing current was updated (no entry, another generation, a held lock or storage failure); the
+    caller then decides whether to invalidate instead.
+    """
+    path = _shared_path(key, identity)
+    try:
+        with locked(path.with_suffix(".lock"), timeout=lock_timeout):
+            cached = json.loads(path.read_text())
+            if cached["generation"] != shared_generation(generation_scope):
+                return False
+            atomic(path, {**cached, "value": mutate(cached["value"])})
+            return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def stored_shared(key, *, identity):
+    """The value last stored under `key`, whatever its age or generation, as the base of an
+    incremental refresh, never as an answer. None when there is none or this context bypasses
+    the shared cache."""
+    if not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1":
+        return None
+    try:
+        cached = json.loads(_shared_path(key, identity).read_text())
+        return cached["value"] if cached.get("revision", "") == _revision.get() else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def shared_read(
+    key,
+    fetch,
+    *,
+    ttl: float = 30,
+    identity=None,
+    immutable: bool = False,
+    lock_timeout: float = 30,
+    generation_scope=None,
+    coalesce_failures: bool = False,
+    keep_base: bool = False,
+):
     """Coalesce a complete logical read under a per-key lock. Never cache failures.
 
     Network/parser exceptions propagate; unavailable storage merely disables caching. Generation
     checks prevent an overlapping write from publishing a pre-write result after invalidation.
+    Explicit generation scopes use invalidate_shared rather than unrelated GitHub writes.
+    Opt-in completion markers share unavailable reads only with existing waiters, and a waiter
+    whose lock wait expires behind a running leader is unavailable rather than a second fetch.
+    With `keep_base`, a value that a write invalidated while it was fetched is still stored, under
+    the generation it began in, so it never answers a read but stays a base for stored_shared.
+    The default invokes each caller's fetch after failures, preserving fetch side effects.
     """
     identity = identity or scope()
-    if not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1":
+    bypass = not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1"
+    if bypass and _cache_only.get():
+        raise CacheOnlyMiss("shared cache bypassed")
+    if bypass:
         return fetch()
-    digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
-    path = root() / "cache" / identity / (digest + ".json")
+    requested_at = time.time()
+    path = _shared_path(key, identity)
+    attempt = path.with_suffix(".attempt")
+
+    def current_generation():
+        return generation(key) if generation_scope is None else shared_generation(generation_scope)
+
+    if _cache_only.get():
+        # Atomic replacement makes an unlocked read safe; waiting on a leader would be a fetch.
+        try:
+            cached = json.loads(path.read_text())
+            if (
+                (immutable or cached["generation"] == current_generation())
+                and cached.get("revision", "") == _revision.get()
+                and 0 <= time.time() - cached["time"] < ttl
+            ):
+                _cache_hit.set(True)
+                return cached["value"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        raise CacheOnlyMiss("no current shared observation")
+
+    def finished(outcome):
+        if not coalesce_failures:
+            return
+        with contextlib.suppress(OSError):
+            atomic(attempt, {"finished_at": time.time(), "revision": _revision.get(), "outcome": outcome})
+
     try:
-        cm = locked(path.with_suffix(".lock"))
+        cm = locked(path.with_suffix(".lock"), timeout=lock_timeout)
         cm.__enter__()
+    except LockWaitExpired:
+        if coalesce_failures:
+            # The leader is still fetching. A second fetch would only compete with it (every
+            # waiter of a slow full listing would start its own), so this wait is unavailable.
+            return None
+        return fetch()
     except OSError:
         return fetch()
     try:
-        epoch = generation(key)
+        epoch = current_generation()
         try:
             cached = json.loads(path.read_text())
             if (
@@ -267,20 +428,78 @@ def shared_read(key, fetch, *, ttl: float = 30, identity=None, immutable: bool =
                 and cached.get("revision", "") == _revision.get()
                 and 0 <= time.time() - cached["time"] < ttl
             ):
+                with contextlib.suppress(OSError):
+                    os.utime(path, follow_symlinks=False)
                 event({"kind": "cache_hit", "read": key[0]})
                 _cache_hit.set(True)
                 return cached["value"]
         except (OSError, ValueError, KeyError, TypeError):
             pass
-        value = fetch()
-        if value is not None and (immutable or generation(key) == epoch):
+        retry_unlocked = False
+        refetched = False
+        if coalesce_failures:
             try:
-                atomic(path, {"time": time.time(), "generation": epoch, "revision": _revision.get(), "value": value})
-            except OSError:
+                previous = json.loads(attempt.read_text())
+                completed = previous["finished_at"]
+                if (
+                    previous["revision"] == _revision.get()
+                    and requested_at < completed
+                    and 0 <= time.time() - completed <= lock_timeout
+                ):
+                    if previous["outcome"] == "unavailable":
+                        # Coalesce only callers that already waited for this attempt.
+                        # A request starting after it ended still gets its own fetch.
+                        return None
+                    # A successful read invalidated by an overlapping write
+                    # needs one new leader, not one full read per waiter.
+                    refetched = previous["outcome"] == "invalidated"
+                    retry_unlocked = not refetched
+            except (OSError, ValueError, KeyError, TypeError):
                 pass
-        return value
+            if not retry_unlocked:
+                try:
+                    # If storage cannot record completion, do not serialize network
+                    # reads behind a cache that cannot publish anything.
+                    atomic(attempt, {"revision": _revision.get(), "outcome": "pending"})
+                except OSError:
+                    retry_unlocked = True
+        if not retry_unlocked:
+            try:
+                value = fetch()
+                saved = False
+                generation_current = immutable or current_generation() == epoch
+                if value is not None and (generation_current or keep_base):
+                    try:
+                        atomic(
+                            path,
+                            {"time": time.time(), "generation": epoch, "revision": _revision.get(), "value": value},
+                        )
+                        saved = generation_current
+                    except OSError:
+                        pass
+                if saved:
+                    prune_shared_cache()
+                if saved and coalesce_failures:
+                    with contextlib.suppress(OSError):
+                        attempt.unlink(missing_ok=True)
+                else:
+                    # At most one replacement fetch per waiting cohort. A
+                    # second overlapping write leaves no shareable inventory;
+                    # later callers can try again without a parallel stampede.
+                    outcome = (
+                        "unavailable"
+                        if value is None or refetched and not generation_current
+                        else ("retry" if generation_current else "invalidated")
+                    )
+                    finished(outcome)
+                return value
+            except BaseException:
+                finished("retry")
+                raise
     finally:
         cm.__exit__(None, None, None)
+    # Exceptions or broken cache storage must not serialize every full fetch.
+    return fetch()
 
 
 def remember_quota(record, identity):
@@ -475,6 +694,24 @@ def content_write(args):
             and re.fullmatch(r"repos/[^/]+/[^/]+/(?:issues|pulls)", endpoint)
         )
     return len(args) > 1 and args[0] in ("pr", "issue") and args[1] in ("create", "comment", "review")
+
+
+def publication_backoff(env=None, *, identity=None) -> float:
+    """Seconds this host's pacer still refuses content writes for the account after a rejection.
+
+    A review admitted now would finish its model work and then sleep in the pacer holding its
+    worker slot, so selection offers other work first while this is positive. Read-only, unlocked.
+    `identity` names a pacing identity directly (the review App's), instead of `env`'s credential.
+    """
+    identity = identity or quota_scope(scope(env))
+    if not identity:
+        return 0.0
+    try:
+        state = json.loads((root() / "quota" / identity / "secondary.json").read_text())
+        until = max(float(state.get("until") or 0), float(state.get("mutation_until") or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+    return max(0.0, until - time.time())
 
 
 def mutation_slot(env):
@@ -834,6 +1071,11 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
 
                 sending(_intent)
                 sent_intent = True
+            if effective.get("_TAUCETI_REVIEW_APP_TOKEN") == "1":
+                from tauceti_worker import review_app
+
+                # A pacing wait can outlast the review App's token; send with a current one.
+                effective = {**review_app.refreshed(effective), "GH_DEBUG": "api"}
             p = subprocess.run(argv, env=effective, capture_output=True, text=True, **kwargs)
         except subprocess.TimeoutExpired as e:
             raw = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else e.stderr or ""
@@ -841,6 +1083,12 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
             raise
         p.stderr = parse_trace(p.stderr or "", identity=scope(effective), records=records)
         p.github_records = records
+        if effective.get("_TAUCETI_REVIEW_APP_TOKEN") == "1" and (
+            "HTTP 401" in p.stderr or any(r.get("status") == 401 for r in records if isinstance(r, dict))
+        ):
+            from tauceti_worker import review_app
+
+            review_app.invalidate(effective.get("GH_TOKEN", ""))  # The token this send used.
         if gql:
             traced = next((r["graphql_cost"] for r in reversed(records) if "graphql_cost" in r), None)
             try:
@@ -1190,6 +1438,15 @@ def migrated_history(args):
 def migrated_identity(args):
     if args not in (["api", "user", "--jq", ".login"], ["api", "/user", "--jq", ".login"]):
         return None
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tauceti_worker import review_app
+
+    if review_app.publishing():
+        # A review publishing through the App edits only the comments the App's bot wrote.
+        bot = review_app.publishing_login()
+        if bot is None:
+            return subprocess.CompletedProcess(args, 1, "", "gh: review App login is not configured\n")
+        return subprocess.CompletedProcess(args, 0, bot + "\n", "")
     login = os.environ.get("_TAUCETI_PINNED_GITHUB_ACCOUNT")
     if (
         login
@@ -1293,18 +1550,20 @@ if __name__ == "__main__":
         if not readonly:
             invalidate(args)
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from tauceti_worker import review_app
         from tauceti_worker.config import GitHubUnavailable
         from tauceti_worker.constants import EX_GITHUB_WAIT
+        from tauceti_worker.github_outbox import NOT_POSTED
 
+        app_env = None
         try:
-            p = execute(["gh", *args], wait=os.environ.get("TAUCETI_GITHUB_EPHEMERAL") != "1")
+            app_env = review_app.request_environment(args)
+            p = execute(["gh", *args], env=app_env, wait=os.environ.get("TAUCETI_GITHUB_EPHEMERAL") != "1")
         except GitHubUnavailable as error:
             # The shell caller cannot catch Python exceptions. Preserve the
             # infrastructure wait marker for its owning worker's stage guard.
             record_block("publication", error.retry_at or time.time() + 60)
-            p = subprocess.CompletedProcess(
-                args, EX_GITHUB_WAIT, "", f"gh: {error}; publication retained for recovery\n"
-            )
+            p = subprocess.CompletedProcess(args, EX_GITHUB_WAIT, "", f"gh: {error}.\n{NOT_POSTED}\n")
         finally:
             if not readonly:
                 invalidate(args)

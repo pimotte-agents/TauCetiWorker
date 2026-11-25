@@ -67,6 +67,25 @@ def main():
         [(stage, c.pr) for stage, c in cascade(pinned, AUTO_STAGES)],
         [("fix", 9), ("rebase", 3), ("review", 2), ("review", 5), ("review", 6), ("rebase", 1), ("fix", 4)],
     )
+    # Upstream's landing tiers: a re-review (tier 1) of an unknown-area PR still waits behind
+    # in-area first reviews, also when review-first ordering moves reviews ahead.
+    sv = survey("PDE")
+    sv.reviewable.actionable.append(Candidate(1, "b" * 40, "re-review", rereview=True))
+    for review_first in (False, True):
+        order = [(stage, c.pr) for stage, c in cascade(sv, AUTO_STAGES, review_first=review_first)]
+        check(
+            f"unknown-area re-review stays behind in-area work (review_first={review_first})",
+            order.index(("review", 1)) > max(order.index(("review", n)) for n in (2, 5, 6)),
+            True,
+        )
+    # Listed-PR promotion swaps only within the same stage, tier and area class.
+    sv = survey("PDE")
+    sv.me_login = "someone"
+    order = [(stage, c.pr) for stage, c in cascade(sv, AUTO_STAGES, frozenset({1}))]
+    check("a listed unknown-area PR is not promoted over in-area work", order[-2:], [("rebase", 1), ("fix", 4)])
+    order = [(stage, c.pr) for stage, c in cascade(sv, AUTO_STAGES, frozenset({6}))]
+    check("a listed in-area PR is still promoted within its stage", order[2], ("review", 6))
+
     for scope in ("", "any", "auto"):
         sv = survey(scope)
         check(f"unpinned scope {scope!r} ranks nothing as unknown", unknown_area_prs(sv), set())

@@ -274,6 +274,9 @@ class BatchView:
     promotion_retry_at: int = 0
     recovery_failures: int = 0
     recovery_after: int = 0
+    # Decision 200: for a running attested landing, the worker's attestation of exactly `head_sha`
+    # that the queue accepted (`tip`, `tree`, `policy_commit`); pr-build's `bors_attested.py` requires it.
+    attestation: dict | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -373,6 +376,7 @@ def batch_detail(batch: BatchView) -> dict:
         "recovery_failures": batch.recovery_failures,
         "train": train,
         "members": [{"pr": m.pr, "head_sha": m.head_sha} for m in batch.members],
+        **({"attestation": batch.attestation} if batch.attestation is not None else {}),
     }
 
 
@@ -682,11 +686,12 @@ class ControllerFeedSource:
         source = inputs.get(member["input_id"]) or {}
         evidence = _loads(source.get("evidence"), {})
         scope = None
-        if evidence.get("admin") and evidence.get("merge_base_sha") and evidence.get("actor_id"):
+        admin = _admin_scope(evidence, member["accepted_head"])
+        if admin is not None:
             scope = {
-                "actor_id": evidence["actor_id"],
+                "actor_id": admin["actor_id"],
                 "head_sha": member["accepted_head"],
-                "merge_base_sha": evidence["merge_base_sha"],
+                "merge_base_sha": admin["merge_base_sha"],
             }
         return MemberView(
             pr=int(member["number"]),
@@ -719,6 +724,8 @@ class ControllerFeedSource:
             for a in self._attempts(row["id"])
             if a["batch_version"] == row["version"]
             and a.get("dispatch_state", "legacy") not in {"prepared", "rejected"}
+            # An unadopted early attempt describes the open batch's prepared tip, never a head's.
+            and (row["state"] == "open" or a.get("early") != 1)
         ]
         latest = attempts[-1] if attempts else None
         state = BATCH_STATES.get(row["state"], row["state"])
@@ -730,19 +737,44 @@ class ControllerFeedSource:
         ):
             state = "running"
         sealed = bool(row["sealed"])
+        head_sha, base_sha = (row["tip"], row["base"]) if sealed else (None, None)
+        if (
+            row["state"] == "open"
+            and sealed
+            and latest is not None
+            and latest.get("early") == 1
+            and latest.get("outcome") == "pending"
+            and latest.get("cancelled_at") is None
+        ):
+            # Decisions 199 B and 200: the next batch's trusted run of its prepared tip on the head's
+            # tip, sent before it is the head. pr-build resolves and revalidates it here, so the batch
+            # is `running` with exactly that tip and base, and stops being so once it is cancelled.
+            state, head_sha, base_sha = "running", latest["head_sha"], latest["base_sha"]
+        attestation = None
+        if state == "running" and latest is not None and latest.get("dispatch_kind") == "attested":
+            stored = row.get("pre_rebase_attestation") if latest.get("early") == 1 else row.get("attestation")
+            note = _loads(stored, {})
+            problem = getattr(self.controller, "_attestation_problem", None)
+            counts = problem is None or problem(stored, head_sha, int(row["id"])) is None
+            if counts and isinstance(note, dict) and note.get("tip") == head_sha and note.get("tree"):
+                attestation = {"tip": note["tip"], "tree": note["tree"], "policy_commit": note.get("policy_commit")}
+        generation = None
+        if latest is not None:
+            generation = int(latest["batch_version"] if latest.get("generation") is None else latest["generation"])
         return BatchView(
             id=int(row["id"]),
             base=self._branch(),
             state=state,
             sealed=sealed,
-            head_sha=row["tip"] if sealed else None,
-            base_sha=row["base"] if sealed else None,
+            head_sha=head_sha,
+            base_sha=base_sha,
             members=self._members(row["id"], inputs),
             candidate_id=int(latest["id"]) if latest else None,
-            generation=int(latest["batch_version"]) if latest else None,
-            staging_ref=self.controller.staging_candidate_ref(int(latest["id"]), int(latest["batch_version"]))
+            generation=generation,
+            staging_ref=self.controller.staging_candidate_ref(int(latest["id"]), generation)
             if latest and hasattr(self.controller, "staging_candidate_ref")
             else None,
+            attestation=attestation,
             promotion_failures=int(row.get("promotion_failures") or 0),
         )
 
@@ -785,6 +817,8 @@ class ControllerFeedSource:
                 attempts = attempts_by_batch[batch["id"]]
                 state = "running" if attempts and attempts[-1].get("outcome") == "pending" else "waiting"
             source = inputs.get(member["input_id"]) or {}
+            if source.get("state") == "inserted" and source.get("batch_id") not in (None, batch["id"]):
+                continue  # a slot displaced by the emergency lane: the owning batch reports the PR
             if batch["state"] == "landed" and (
                 member["withdrawn"] or (source.get("state") == "cancelled" and not source.get("landed_sha"))
             ):
@@ -806,14 +840,14 @@ class ControllerFeedSource:
                 continue
             if row["state"] not in ("waiting", "reserved", "inserted"):
                 continue
-            evidence = _loads(row.get("evidence"), {})
-            if evidence.get("admin") and evidence.get("merge_base_sha") and evidence.get("actor_id"):
+            admin = _admin_scope(_loads(row.get("evidence"), {}), row["head_sha"])
+            if admin is not None:
                 approvals.append(
                     {
                         "pr": int(row["number"]),
-                        "actor_id": int(evidence["actor_id"]),
+                        "actor_id": int(admin["actor_id"]),
                         "head_sha": str(row["head_sha"]),
-                        "merge_base_sha": str(evidence["merge_base_sha"]),
+                        "merge_base_sha": str(admin["merge_base_sha"]),
                     }
                 )
         return approvals
@@ -938,3 +972,15 @@ def _loads(text, default):
     except ValueError:
         return default
     return value if isinstance(value, type(default)) else default
+
+
+def _admin_scope(evidence: dict, head_sha: str) -> dict | None:
+    """The admin approval Bors's scope check accepts for `head_sha`: the original evidence when an admin
+    gave it, else a later admin re-approval of the same head (`evidence.admin_reapproval`)."""
+    if evidence.get("admin") and evidence.get("merge_base_sha") and evidence.get("actor_id"):
+        return evidence
+    again = evidence.get("admin_reapproval")
+    if isinstance(again, dict) and again.get("merge_base_sha") and again.get("actor_id"):
+        if again.get("head_sha") == head_sha:
+            return again
+    return None
